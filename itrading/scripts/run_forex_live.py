@@ -32,60 +32,232 @@ def _get_eod_cutoff_dt(instrument: str, now_utc: datetime) -> datetime:
         eod_eastern = eod_eastern + timedelta(days=1)
     return eod_eastern.astimezone(pytz.utc)
 
-async def _graceful_flatten_positions_and_orders(instrument: str, params: dict):
-    """Flatten all open positions and pending orders for the instrument, with minimal loss."""
-    # Cancel/replace all LMT/STP orders, close position at market if needed
+_EOD_CANCEL_TIMEOUT_SECONDS = 10.0
+_EOD_FILL_TIMEOUT_SECONDS = 30.0
+_EOD_RETRY_SECONDS = 30.0
+_eod_protected_trade_ids: set = set()
+
+
+async def _wait_until(predicate, timeout_seconds: float, poll_seconds: float = 0.25) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while not predicate():
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(poll_seconds)
+    return True
+
+
+async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) -> bool:
+    """Cancel working orders, then close the position at market.
+
+    Returns False only when nothing was submitted and it is safe to retry.
+    """
     if ib is None or not ib.isConnected():
         logger.warning(f"[EOD-FLAT] IB not connected, cannot flatten {instrument}")
-        return
-    # Cancel all open LMT/STP orders
+        return False
+
     open_orders = _get_open_orders_for_instrument(instrument)
+    open_ids = {o.get('order_id') for o in open_orders}
+    # Bridge trades whose protective orders are still working are known to hold a position.
+    protected = []
+    if live_lifecycle_bridge is not None:
+        protected = [
+            t for t in live_lifecycle_bridge.trades.values()
+            if t.symbol.upper() == instrument and t.status not in {'CLOSED', 'CANCELLED', 'REJECTED'}
+            and ({t.take_profit_order_id, t.stop_loss_order_id} & open_ids)
+        ]
+
+    # Remember which trades were protected, so a retry after a partial cancel still knows them.
+    _eod_protected_trade_ids.update(t.trade_id for t in protected)
+
+    def active_protected() -> list:
+        if live_lifecycle_bridge is None:
+            return []
+        return [
+            live_lifecycle_bridge.trades[trade_id] for trade_id in sorted(_eod_protected_trade_ids)
+            if trade_id in live_lifecycle_bridge.trades
+            and live_lifecycle_bridge.trades[trade_id].status not in {'CLOSED', 'CANCELLED', 'REJECTED'}
+        ]
+
+    def signed_ledger(trades: list) -> float:
+        return sum(t.remaining_size if t.direction == 'LONG' else -t.remaining_size for t in trades)
+
+    # Preferred exit: re-price the working TP, so the stop stays in force until the position is gone.
+    repriced = []
+    price = _current_live_price()
+    for trade in active_protected():
+        if trade.parent_order_id in open_ids or trade.pending_exit_reason:
+            continue
+        if await _close_trade_now(params, trade, price, 'EOD_FLATTEN'):
+            repriced.append(trade)
+    if repriced:
+        await _wait_until(
+            lambda: all(t.status == 'CLOSED' for t in repriced), _EOD_MARKETABLE_WAIT_SECONDS)
+    open_orders = _get_open_orders_for_instrument(instrument)
+
+    position = _get_net_position_for_forex_pair(instrument)
+    if position is not None and position['qty'] * signed_ledger(active_protected()) < 0:
+        logger.critical(
+            f"[EOD-FLAT] {instrument} broker position {position['qty']} opposes the fill ledger; "
+            f"protection left in place. Reconcile in TWS.")
+        return False
+
     for order_info in open_orders:
         order_id = order_info.get('order_id')
         if order_id is None:
             continue
-
-        cancelled = False
         try:
-            # Attempt to cancel using the integer order_id
             order_to_cancel = next((o for o in ib.openOrders() if o.orderId == order_id), None)
             if order_to_cancel:
                 ib.cancelOrder(order_to_cancel)
-                logger.info(f"[EOD-FLAT] Cancelled order by order_id {order_id} for {instrument}")
-                cancelled = True
+                logger.info(f"[EOD-FLAT] Cancel requested for order {order_id} ({instrument})")
             else:
                 logger.warning(f"[EOD-FLAT] Could not find order object for order_id {order_id}")
         except Exception as exc:
             logger.warning(f"[EOD-FLAT] Failed to cancel order by order_id {order_id}: {exc}")
 
-        if not cancelled:
-            logger.error(f"[EOD-FLAT] Could not cancel order {order_id} for {instrument} by any method.")
-            
-    # Close open position if any
-    positions = ib.positions()
-    for pos in positions:
-        contract = getattr(pos, 'contract', None)
-        symbol = str(getattr(contract, 'symbol', '') or '').upper()
-        currency = str(getattr(contract, 'currency', '') or '').upper()
-        sec_type = str(getattr(contract, 'secType', '') or '').upper()
-        qty = _safe_float(getattr(pos, 'position', 0.0), 0.0)
-        if symbol + currency == instrument and abs(qty) > 0.0:
-            # Place market order to flatten
-            action = 'SELL' if qty > 0 else 'BUY'
-            try:
-                # Ensure exchange is set for Forex contracts
-                if hasattr(contract, 'exchange'):
-                    contract.exchange = 'IDEALPRO'
-                order = Order()
-                order.action = action
-                order.orderType = 'MKT'
-                order.totalQuantity = abs(qty)
-                order.tif = 'DAY'
-                ib.placeOrder(contract, order)
-                logger.info(f"[EOD-FLAT] Placed market {action} to flatten {instrument} qty={qty}")
-            except Exception as exc:
-                logger.warning(f"[EOD-FLAT] Failed to place market {action} for {instrument}: {exc}")
+    # A market order sent while TP/SL are still working could later reverse the position.
+    if open_orders and not await _wait_until(
+            lambda: ib.isConnected() and not _get_open_orders_for_instrument(instrument),
+            _EOD_CANCEL_TIMEOUT_SECONDS):
+        logger.error(
+            f"[EOD-FLAT] Cancellation not confirmed for {instrument}; no market order sent. Will retry.")
+        return False
 
+    # Re-read after cancellation: children may have filled while the cancel was in flight.
+    closes = []  # (contract, action, quantity, bridge trade or None)
+    active_trades = active_protected()
+    position = _get_net_position_for_forex_pair(instrument)
+    if _eod_protected_trade_ids:
+        # The fill ledger sizes the exit; positions() can lag a child fill or differ for spot FX.
+        ledger = signed_ledger(active_trades)
+        available = abs(ledger)
+        if position is not None and active_trades:
+            if position['qty'] * ledger < 0:
+                logger.critical(f"[EOD-FLAT] {instrument} position/ledger sign mismatch; verify in TWS.")
+                return False
+            if abs(position['qty'] - ledger) > 0.5:
+                logger.critical(
+                    f"[EOD-FLAT] {instrument} position {position['qty']} differs from ledger {ledger}; "
+                    f"closing the smaller amount. Verify in TWS.")
+                available = min(available, abs(position['qty']))
+        for trade in active_trades:
+            quantity = min(trade.remaining_size, available)
+            if quantity > 0:
+                available -= quantity
+                action = 'SELL' if trade.direction == 'LONG' else 'BUY'
+                closes.append((Forex(instrument), action, quantity, trade))
+    elif position is not None:
+        action = 'SELL' if position['qty'] > 0 else 'BUY'
+        closes.append((position['contract'], action, abs(position['qty']), None))
+
+    if not closes:
+        if position is not None:
+            logger.warning(
+                f"[EOD-FLAT] {instrument} positions() still shows {position['qty']} but the ledger is flat; "
+                f"verify in TWS.")
+        _eod_protected_trade_ids.clear()
+        return True
+
+    for contract, action, quantity, bridge_trade in closes:
+        if hasattr(contract, 'exchange'):
+            contract.exchange = 'IDEALPRO'
+        order = Order()
+        order.action = action
+        order.orderType = 'MKT'
+        order.totalQuantity = quantity
+        order.tif = 'DAY'
+        order.orderId = ib.client.getReqId()
+        if bridge_trade is not None:
+            live_lifecycle_bridge.register_manual_exit_order(
+                bridge_trade.trade_id, order.orderId, 'EOD_FLATTEN', action, quantity)
+
+        try:
+            placed = ib.placeOrder(contract, order)
+        except Exception as exc:
+            logger.critical(f"[EOD-FLAT] Market {action} {quantity} {instrument} failed: {exc}. Verify in TWS.")
+            continue
+        logger.info(f"[EOD-FLAT] Placed market {action} to flatten {instrument} qty={quantity}")
+
+        if not await _wait_until(lambda: placed.orderStatus.status == 'Filled', _EOD_FILL_TIMEOUT_SECONDS):
+            logger.critical(
+                f"[EOD-FLAT] Fill NOT confirmed for order {order.orderId} "
+                f"(status={placed.orderStatus.status}). Not resubmitting; verify {instrument} in TWS.")
+
+    _eod_protected_trade_ids.clear()
+    return True
+
+
+def _adopt_working_brackets_on_restart(params: dict, fills: list) -> int:
+    """Rebuild bridge state for brackets still working at the broker."""
+    instrument = str(params.get('FOREX_INSTRUMENT', '')).strip().upper()
+    if live_lifecycle_bridge is None or not instrument:
+        return 0
+
+    open_orders = _get_open_orders_for_instrument(instrument)
+    orders_by_id = {o['order_id']: o for o in open_orders}
+    brackets: dict[int, list[dict]] = {}
+    for order_info in open_orders:
+        if order_info['parent_id'] > 0:
+            brackets.setdefault(order_info['parent_id'], []).append(order_info)
+
+    position = _get_net_position_for_forex_pair(instrument)
+    known_parents = {
+        t.parent_order_id for t in live_lifecycle_bridge.trades.values()
+        if t.status not in {'CLOSED', 'CANCELLED', 'REJECTED'}
+    }
+    adopted = 0
+    for parent_id, children in brackets.items():
+        if parent_id in known_parents:
+            continue
+        take_profit = next((o for o in children if o['order_type'] == 'LMT'), None)
+        stop_loss = next((o for o in children if o['order_type'].startswith('STP')), None)
+        parent = orders_by_id.get(parent_id)
+        size = max(o['remaining'] for o in children)
+        entry_filled = parent is None or parent['filled'] > 0
+        if parent is not None and parent['filled'] > 0:
+            size = parent['filled']
+
+        entry_price = None
+        entry_time = None
+        entry_fills = [
+            (_safe_float(f.execution.shares), _safe_float(f.execution.price),
+             getattr(f.execution, 'time', None)) for f in fills or []
+            if getattr(f.execution, 'orderId', None) == parent_id
+            and _contract_matches_forex_pair(f.contract, instrument)
+        ]
+        total = sum(qty for qty, _, _ in entry_fills)
+        if total > 0:
+            entry_price = sum(qty * price for qty, price, _ in entry_fills) / total
+            times = [at for _, _, at in entry_fills if isinstance(at, datetime)]
+            entry_time = min(times) if times else None
+        elif entry_filled and position is not None:
+            entry_price = position['avg_cost'] or None
+        if entry_filled and entry_time is None:
+            logger.warning(f"[LIVE-BRIDGE] Entry time unknown for parent {parent_id}; trade age counts from now.")
+
+        live_lifecycle_bridge.adopt_bracket(
+            symbol=instrument,
+            direction='LONG' if children[0]['action'] == 'SELL' else 'SHORT',
+            size=size,
+            parent_order_id=parent_id,
+            take_profit_order_id=take_profit['order_id'] if take_profit else None,
+            stop_loss_order_id=stop_loss['order_id'] if stop_loss else None,
+            take_profit=take_profit['lmt_price'] if take_profit else 0.0,
+            stop_loss=stop_loss['aux_price'] if stop_loss else 0.0,
+            entry_price=entry_price,
+            entry_filled=entry_filled,
+            entry_time=entry_time,
+        )
+        adopted += 1
+
+    if position is not None and not brackets:
+        logger.error(
+            f"[LIVE-BRIDGE] {instrument} position {position['qty']} has no working bracket; verify protection.")
+    return adopted
+
+import copy
 import importlib
 import json
 import os
@@ -103,7 +275,7 @@ from ib_async import IB, Forex, util, Order, ExecutionFilter
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent))
 
 from itrading.src.logger import ITradingLogger
-from itrading.src.live_lifecycle_bridge import LiveLifecycleBridge
+from itrading.src.live_lifecycle_bridge import LiveLifecycleBridge, TradeAgePolicy
 from itrading.src.strategy import ITradingStrategyAUDUSD as DefaultITradingStrategy
 
 # ---------------------------------------------------------------------------
@@ -1053,6 +1225,21 @@ def _on_ib_exec_details_event(*args):
     _save_snapshot_5_minutes()
 
 
+def _on_ib_commission_report_event(trade, fill, report):
+    """Commission reports arrive after execDetails, so apply them separately."""
+    if live_lifecycle_bridge is None:
+        return
+    execution = getattr(fill, 'execution', None)
+    if execution is None:
+        return
+    live_lifecycle_bridge.on_commission(
+        _safe_int(getattr(execution, 'orderId', None), 0),
+        _safe_float(getattr(report, 'commission', None), 0.0),
+        str(getattr(execution, 'execId', '') or '').strip() or None,
+    )
+    _save_snapshot_5_minutes()
+
+
 def _on_ib_error_event(*args):
     """Log IB API errors/warnings relevant to live market data subscriptions."""
     try:
@@ -1083,6 +1270,9 @@ def _setup_ib_lifecycle_handlers():
         ib.execDetailsEvent += _on_ib_exec_details_event
     else:
         logger.warning("IB client does not expose execDetailsEvent; live lifecycle fill mirroring is limited.")
+
+    if hasattr(ib, 'commissionReportEvent'):
+        ib.commissionReportEvent += _on_ib_commission_report_event
 
     if hasattr(ib, 'errorEvent'):
         ib.errorEvent += _on_ib_error_event
@@ -1372,23 +1562,160 @@ def _cancel_open_order_for_instrument(forex_pair: str, order_id: int) -> bool:
         return False
 
 
-def _replace_open_stop_order(forex_pair: str, order_id: int, new_stop_price: float) -> bool:
-    """Modify an existing live STP order in place by resubmitting the same order id."""
+_ORDER_ACK_TIMEOUT_SECONDS = 5.0
+_EOD_MARKETABLE_WAIT_SECONDS = 10.0
+_MARKETABLE_CROSS_PIPS = 10.0
+_AGE_CHECK_INTERVAL_SECONDS = 15.0
+_MAX_PRICE_AGE_SECONDS = 30.0
+
+
+async def _modify_order_and_confirm(forex_pair: str, order_id: int, field: str, value: float) -> bool:
+    """Modify a working order in place; True only once the broker echoes the new value."""
     trade = _get_open_trade_snapshot_by_order_id(forex_pair, order_id)
     if trade is None:
         return False
 
+    # Send a copy: IB's openOrder echo updates trade.order, which is the acknowledgement.
+    modified = copy.copy(trade.order)
+    setattr(modified, field, float(value))
+    modified.transmit = True
+
+    def acknowledged() -> bool:
+        return abs(float(getattr(trade.order, field)) - value) < 1e-7
+
+    def done() -> bool:
+        return trade.orderStatus.status in {'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'}
+
+    if done():
+        return False
+    try:
+        ib.placeOrder(trade.contract, modified)
+    except Exception as exc:
+        logger.warning(f"Could not modify order {order_id} for {forex_pair}: {exc}")
+        return False
+
+    await _wait_until(lambda: acknowledged() or done(), _ORDER_ACK_TIMEOUT_SECONDS)
+    if acknowledged():
+        return True
+    logger.critical(
+        f"Modification of order {order_id} ({field}={value}) NOT acknowledged "
+        f"(status={trade.orderStatus.status}); verify {forex_pair} protection in TWS.")
+    return False
+
+
+def _current_live_price() -> Optional[float]:
+    """Latest 5-second close, or None when the feed is stale."""
+    if g_last_tick_info is None or last_live_bar_received_at is None:
+        return None
+    if (datetime.now(timezone.utc) - last_live_bar_received_at).total_seconds() > _MAX_PRICE_AGE_SECONDS:
+        return None
+    price = _safe_float(g_last_tick_info[1], 0.0)
+    return price if price > 0 else None
+
+
+async def _close_trade_now(params: dict, trade, price: Optional[float], reason: str) -> bool:
+    """Re-price the working TP through the market so OCA retires the stop with no unprotected gap."""
+    instrument = str(params.get('FOREX_INSTRUMENT', '')).strip().upper()
+    order_id = _safe_int(trade.take_profit_order_id, 0)
+    if price is None or order_id <= 0 or _get_open_trade_snapshot_by_order_id(instrument, order_id) is None:
+        return False
+
+    pip = TradeAgePolicy.from_params(params).pip_value
+    sign = 1 if trade.direction == 'LONG' else -1
+    marketable = round(price - sign * _MARKETABLE_CROSS_PIPS * pip, _safe_int(params.get('PRICE_PRECISION', 5), 5))
+    live_lifecycle_bridge.mark_forced_exit(trade.trade_id, reason)
+    if await _modify_order_and_confirm(instrument, order_id, 'lmtPrice', marketable):
+        logger.info(f"[{reason}] {trade.trade_id}: take-profit re-priced to marketable {marketable}")
+        return True
+    live_lifecycle_bridge.mark_forced_exit(trade.trade_id, None)
+    return False
+
+
+async def _manage_trade_age(params: dict, now_utc: datetime) -> None:
+    """Tighten (or optionally close) stale trades; optional pre-EOD tighten."""
+    if live_lifecycle_bridge is None or ib is None or not ib.isConnected():
+        return
+    policy = TradeAgePolicy.from_params(params)
+    if policy.max_trade_age_minutes <= 0 and not policy.eod_tighten_time:
+        return
+    price = _current_live_price()
+    if price is None:
+        return
+
+    instrument = str(params.get('FOREX_INSTRUMENT', '')).strip().upper()
+    force_tighten = False
+    if policy.eod_tighten_time:
+        now_et = now_utc.astimezone(pytz.timezone('US/Eastern'))
+        force_tighten = now_et.strftime('%H:%M') >= policy.eod_tighten_time.zfill(5) and now_et.hour < 17
+
+    open_ids = {o['order_id'] for o in _get_open_orders_for_instrument(instrument)}
+    for trade in list(live_lifecycle_bridge.trades.values()):
+        # Leave partially filled entries alone until the parent is done.
+        if trade.symbol.upper() != instrument or trade.parent_order_id in open_ids:
+            continue
+        action = live_lifecycle_bridge.evaluate_stale_trade(trade, price, now_utc, policy, force_tighten)
+        if action is None:
+            continue
+        if action[0] == 'CLOSE':
+            await _close_trade_now(params, trade, price, 'STALE_EXIT')
+            continue
+        new_stop = round(action[1], _safe_int(params.get('PRICE_PRECISION', 5), 5))
+        if trade.stop_loss_order_id and await _modify_order_and_confirm(
+                instrument, trade.stop_loss_order_id, 'auxPrice', new_stop):
+            live_lifecycle_bridge.update_trade_protection(trade.trade_id, stop_loss=new_stop)
+            logger.info(f"[STALE-TRADE] {trade.trade_id}: stop tightened to {new_stop}")
+
+
+def _eod_flatten_enabled(params: dict) -> bool:
+    return bool(params.get(
+        'enable_eod_flatten', params.get('STRATEGY_PARAMS', {}).get('enable_eod_flatten', True)))
+
+
+def _eod_submission_blocked(params: dict, now_utc: datetime) -> bool:
+    """No new orders from the flatten time until the 17:00 ET roll."""
+    if not _eod_flatten_enabled(params):
+        return False
+    instrument = str(params.get('FOREX_INSTRUMENT', '')).strip().upper()
+    now_et = now_utc.astimezone(pytz.timezone('US/Eastern'))
+    cutoff_hour = 15 if instrument == 'NZDUSD' else 17
+    start = now_et.replace(hour=cutoff_hour, minute=0, second=0, microsecond=0) - timedelta(minutes=15)
+    return start <= now_et < now_et.replace(hour=17, minute=0, second=0, microsecond=0)
+
+
+async def _run_order_management_cycle(params: dict, state: dict, now_utc: datetime) -> None:
+    """One main-loop pass of EOD flatten (highest priority) and stale-trade management."""
+    instrument = str(params.get('FOREX_INSTRUMENT', DEFAULT_FOREX_INSTRUMENT)).strip().upper()
+    eod_cutoff = _get_eod_cutoff_dt(instrument, now_utc)
+    flatten_time = eod_cutoff - timedelta(minutes=15)
+    # The cutoff rolls to the next day once passed, so re-arm while ahead of the window.
+    if now_utc < flatten_time:
+        state['flattened'] = False
+        state['retry_at'] = None
+        _eod_protected_trade_ids.clear()
+    elif _eod_flatten_enabled(params):
+        retry_at = state.get('retry_at')
+        if not state.get('flattened') and (retry_at is None or now_utc >= retry_at):
+            logger.info(f"[EOD-FLAT] Triggering EOD flatten for {instrument} at {now_utc} (EOD={eod_cutoff})")
+            state['flattened'] = await _graceful_flatten_positions_and_orders(instrument, params)
+            state['retry_at'] = now_utc + timedelta(seconds=_EOD_RETRY_SECONDS)
+        return
+
+    age_at = state.get('age_at')
+    if age_at is None or now_utc >= age_at:
+        state['age_at'] = now_utc + timedelta(seconds=_AGE_CHECK_INTERVAL_SECONDS)
+        try:
+            await _manage_trade_age(params, now_utc)
+        except Exception as exc:
+            logger.error(f"[STALE-TRADE] Management failed: {exc}", exc_info=True)
+
+
+async def _replace_open_stop_order(forex_pair: str, order_id: int, new_stop_price: float) -> bool:
+    """Modify an existing live STP order in place and wait for the broker to confirm."""
+    trade = _get_open_trade_snapshot_by_order_id(forex_pair, order_id)
     order = getattr(trade, 'order', None)
     if order is None or str(getattr(order, 'orderType', '') or '').upper() != 'STP':
         return False
-
-    try:
-        order.auxPrice = float(new_stop_price)
-        ib.placeOrder(trade.contract, order)
-        return True
-    except Exception as exc:
-        logger.warning(f"Could not modify stop order {order_id} for {forex_pair} -> {new_stop_price:.5f}: {exc}")
-        return False
+    return await _modify_order_and_confirm(forex_pair, order_id, 'auxPrice', new_stop_price)
 
 
 async def _manage_gbpusd_dynamic_exits(params: dict, current_price: float, current_dt: datetime) -> bool:
@@ -1538,7 +1865,7 @@ async def _manage_gbpusd_dynamic_exits(params: dict, current_price: float, curre
         _emit_exit_diag(time_exit_status, break_even_status, trailing_status, new_stop_price, action_be='min distance not met', action_trail='min distance not met')
         return False
 
-    if _replace_open_stop_order(instrument, int(trade.stop_loss_order_id), new_stop_price):
+    if await _replace_open_stop_order(instrument, int(trade.stop_loss_order_id), new_stop_price):
         if live_lifecycle_bridge is not None:
             live_lifecycle_bridge.update_trade_protection(trade.trade_id, stop_loss=new_stop_price)
         fired_break_even = break_even_status == 'armed' and (not enable_trailing or move_pips < trail_trigger_pips)
@@ -2288,8 +2615,70 @@ def _normalize_ib_bars_df(df, source_name):
     return normalized
 
 
-def _to_latest_5min_bar(live_df):
-    """Convert realtime 5-second bars to the latest completed 5-minute OHLCV bar."""
+_BAR_INTERVAL = pd.Timedelta(minutes=5)
+_SECONDS_BARS_PER_INTERVAL = 60
+
+
+def _completed_bars_only(df, as_of: pd.Timestamp):
+    """Drop bars (labelled by open time, naive UTC) that have not closed by *as_of*."""
+    if df is None or df.empty:
+        return df
+    return df[df.index + _BAR_INTERVAL <= as_of]
+
+
+async def _fetch_recent_bars(params: dict, gap_seconds: float):
+    """Request recent historical bars to backfill a hole in the live stream."""
+    instrument = params['FOREX_INSTRUMENT']
+    seconds = max(int(gap_seconds) + 600, 3600)
+    duration = f"{seconds} S" if seconds <= 86400 else f"{-(-seconds // 86400)} D"
+    bars = await _await_with_timeout(
+        ib.reqHistoricalDataAsync(
+            Forex(instrument),
+            endDateTime='',
+            durationStr=duration,
+            barSizeSetting=params.get('BAR_SIZE', '5 mins'),
+            whatToShow='MIDPOINT',
+            useRTH=bool(params.get('IB_USE_RTH_HISTORICAL', False)),
+        ),
+        _ib_request_timeout_seconds(params),
+        f"reqHistoricalDataAsync[{instrument}]-backfill",
+        default=[],
+    )
+    if not bars:
+        return None
+    return _normalize_ib_bars_df(util.df(bars), 'backfill')
+
+
+async def _extend_history_with_completed_bars(history, live_df, params: dict):
+    """Append every completed 5-minute bar since the history tail.
+
+    Returns None when bars are missing and cannot be backfilled, so the caller does not trade on a gap.
+    """
+    bucket_start = live_df.index.max().floor('5min')
+    first_expected = history.index.max() + _BAR_INTERVAL
+    if first_expected >= bucket_start:
+        return history
+
+    aggregated = _to_completed_5min_bars(live_df)
+    aggregated = aggregated[aggregated.index >= first_expected]
+    parts = [history, aggregated]
+
+    expected = pd.date_range(first_expected, bucket_start - _BAR_INTERVAL, freq=_BAR_INTERVAL)
+    if len(expected.difference(aggregated.index)):
+        fetched = await _fetch_recent_bars(params, (bucket_start - first_expected).total_seconds())
+        if fetched is not None:
+            fetched = fetched[(fetched.index >= first_expected) & (fetched.index < bucket_start)]
+        if fetched is None or fetched.empty:
+            logger.warning(f"Missing 5-minute bars since {first_expected} and backfill returned nothing.")
+            return None
+        parts.append(fetched)
+
+    combined = pd.concat([part for part in parts if not part.empty])
+    return combined[~combined.index.duplicated(keep='last')].sort_index().tail(5000)
+
+
+def _to_completed_5min_bars(live_df):
+    """Convert realtime 5-second bars to fully covered, closed 5-minute OHLCV bars."""
     if live_df is None or live_df.empty:
         return live_df
 
@@ -2309,11 +2698,11 @@ def _to_latest_5min_bar(live_df):
         logger.warning("Live dataframe is missing OHLC columns; skipping this cycle.")
         return pd.DataFrame()
 
-    live_5min = live_df.resample('5min').agg(agg).dropna(subset=['open', 'high', 'low', 'close'])
-    if live_5min.empty:
-        return live_5min
-
-    return live_5min.tail(1)
+    resampled = live_df.resample('5min')
+    live_5min = resampled.agg(agg)
+    covered = resampled.size().reindex(live_5min.index) >= _SECONDS_BARS_PER_INTERVAL
+    closed = live_5min.index < live_df.index.max().floor('5min')
+    return live_5min[covered.to_numpy() & closed].dropna(subset=['open', 'high', 'low', 'close'])
 
 def load_params():
     """Load parameters from profile-specific config with backward-compatible fallback.
@@ -2522,14 +2911,9 @@ async def run_strategy_on_live_bar(live_bars):
         logger.warning("Live DataFrame is empty. Skipping.")
         return
 
-    # Align realtime 5-second stream with strategy's 5-minute bar logic.
-    live_df = _to_latest_5min_bar(live_df)
-    if live_df is None or live_df.empty:
-        logger.info("No completed 5-minute live bar available yet. Skipping this cycle.")
-        return
-
-    latest_live_dt = live_df.index.max().to_pydatetime()
-    latest_live_close = _safe_float(live_df['close'].iloc[-1], 0.0)
+    # Latest tick price/interval, used only by intrabar exit management.
+    current_bar_dt = live_df.index.max().floor('5min').to_pydatetime()
+    current_price = _safe_float(live_df['close'].iloc[-1], 0.0)
 
     instrument = str(params.get('FOREX_INSTRUMENT', '')).strip().upper()
     cycle_open_orders = _get_open_orders_for_instrument(instrument)
@@ -2540,16 +2924,17 @@ async def run_strategy_on_live_bar(live_bars):
     cycle_snapshot_document = _build_runtime_snapshot_document(
         instrument=instrument,
         params=params,
-        last_processed_bar_dt=latest_live_dt,
+        last_processed_bar_dt=current_bar_dt,
         broker_snapshot=last_strategy_broker_snapshot,
         instrument_nlv=last_strategy_instrument_nlv,
         open_orders=cycle_open_orders,
     )
 
-    if await _manage_gbpusd_dynamic_exits(params, latest_live_close, latest_live_dt):
+    if not _eod_submission_blocked(params, datetime.now(timezone.utc)) and \
+            await _manage_gbpusd_dynamic_exits(params, current_price, current_bar_dt):
         _save_snapshot_5_minutes(
             params=params,
-            last_processed_bar_dt=latest_live_dt,
+            last_processed_bar_dt=current_bar_dt,
             broker_snapshot=last_strategy_broker_snapshot,
             instrument_nlv=last_strategy_instrument_nlv,
             open_orders=_get_open_orders_for_instrument(instrument) or cycle_open_orders,
@@ -2567,9 +2952,13 @@ async def run_strategy_on_live_bar(live_bars):
         logger.warning("Historical data not available. Cannot analyze live bars.")
         return
     
-    # Combine: historical (provides warm-up) + new live bar (current analysis)
-    combined_df = pd.concat([historical_df, live_df])
-    combined_df = combined_df[~combined_df.index.duplicated(keep='last')]  # Remove duplicates, keep latest
+    # Persist all completed bars so indicators never see a gap or a forming bar.
+    combined_df = await _extend_history_with_completed_bars(historical_df, live_df, params)
+    if combined_df is None:
+        return
+    historical_df = combined_df
+    latest_live_dt = combined_df.index.max().to_pydatetime()
+    latest_live_close = _safe_float(combined_df['close'].iloc[-1], 0.0)
     
     # =====================================================================
     # CRITICAL: Use sufficient historical context for indicator calculation
@@ -2667,7 +3056,11 @@ async def run_strategy_on_live_bar(live_bars):
             logger.info(f"✅ Signal received from strategy (fresh): {signal}")
 
             max_positions = _resolve_max_positions_per_symbol(params)
-            open_order_slots = _count_open_order_slots_for_forex_pair(instrument)
+            open_order_slots = max(
+                _count_open_order_slots_for_forex_pair(instrument),
+                _count_open_broker_position_slots_for_forex_pair(instrument),
+                _count_active_live_bridge_trades_for_pair(instrument),
+            )
             cap_blocked = open_order_slots >= max_positions
 
             signal_units = _safe_float(signal.get('size', 0.0), 0.0)
@@ -2685,6 +3078,10 @@ async def run_strategy_on_live_bar(live_bars):
                     f"(open_order_slots={open_order_slots}, max_positions={max_positions})")
                 return
 
+            if _eod_submission_blocked(params, datetime.now(timezone.utc)):
+                logger.info(f"Skipping order: EOD flat window for {instrument} (until 17:00 ET).")
+                return
+
             contract = Forex(params['FOREX_INSTRUMENT'])
             qualified_trade = await _await_with_timeout(
                 ib.qualifyContractsAsync(contract),
@@ -2696,6 +3093,12 @@ async def run_strategy_on_live_bar(live_bars):
                 logger.warning(f"Skipping live trade placement: contract qualification timed out for {instrument}.")
                 return
             await execute_live_trade(contract, signal, params)
+            if live_lifecycle_bridge is not None:
+                stats = live_lifecycle_bridge.get_stats_snapshot()
+                logger.info(
+                    f"[LIVE-BRIDGE] Post-submit stats | registered={stats['registered']} "
+                    f"entries_filled={stats['entries_filled']} open_trades={stats['open_trades']} "
+                    f"closed_trades={stats['closed_trades']} (fills are reported by ENTRY FILLED)")
         else:
             logger.info("No signal generated in this analysis cycle (all conditions not met).")
 
@@ -2753,6 +3156,7 @@ async def run_historical_analysis(params):
     if historical_df is None or historical_df.empty:
         logger.error("❌ Historical data normalization failed. Exiting.")
         return False
+    historical_df = _completed_bars_only(historical_df, pd.Timestamp.now(tz='UTC').tz_localize(None))
 
     cerebro = bt.Cerebro(stdstats=False)
     data = bt.feeds.PandasData(dataname=historical_df)
@@ -2847,6 +3251,7 @@ async def run_bot():
     # 2. Reconcile any executions IB already has that the bridge missed
     #    (e.g., trades placed before this session / after a restart).
     # -----------------------------------------------------------------
+    fills = []
     try:
         ef = ExecutionFilter()
         # Look back up to 7 days so recently closed trades are captured.
@@ -2890,6 +3295,12 @@ async def run_bot():
         await _repair_expired_day_exit_orders_on_restart(params)
     except Exception as exc:
         logger.warning(f"[EXIT-REPAIR] Startup exit-repair failed (non-fatal): {exc}")
+
+    try:
+        if _adopt_working_brackets_on_restart(params, fills):
+            _save_snapshot_5_minutes(params=params)
+    except Exception as exc:
+        logger.error(f"[LIVE-BRIDGE] Could not adopt working brackets: {exc}")
 
     if not await run_historical_analysis(params):
         return
@@ -2945,21 +3356,9 @@ async def run_bot():
     subscription_started_at = datetime.now(timezone.utc)
 
     try:
-        eod_flattened = False
+        management_state: dict = {}
         while ib.isConnected():
-            # EOD flatten logic
-            enable_eod_flatten = params.get('enable_eod_flatten', True)
-            instrument = str(params.get('FOREX_INSTRUMENT', DEFAULT_FOREX_INSTRUMENT)).strip().upper()
-            now_utc = datetime.now(timezone.utc)
-            eod_cutoff = _get_eod_cutoff_dt(instrument, now_utc)
-            flatten_time = eod_cutoff - timedelta(minutes=15)
-            if enable_eod_flatten and not eod_flattened and now_utc >= flatten_time and now_utc < eod_cutoff:
-                logger.info(f"[EOD-FLAT] Triggering EOD flatten for {instrument} at {now_utc} (EOD={eod_cutoff})")
-                await _graceful_flatten_positions_and_orders(instrument, params)
-                eod_flattened = True
-            # Reset flag after EOD passes
-            if now_utc > eod_cutoff:
-                eod_flattened = False
+            await _run_order_management_cycle(params, management_state, datetime.now(timezone.utc))
 
             # Watchdog: if no bars arrive shortly after subscription, switch source and retry.
             if live_bar_count == 0:

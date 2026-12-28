@@ -1110,6 +1110,11 @@ class ITradingStrategy(bt.Strategy):
         self.window_expiry_bar = None
         self.window_breakout_level = None  # Price level that must be broken for entry
 
+        # Last processed live bar (time and index), used to rebase window indexes between cycles.
+        self.state_anchor_dt = None
+        self.state_anchor_bar = None
+        self._live_state_rebased = False
+
         # 🔧 CRITICAL FIX: Store original signal trigger candle for validation
         self.signal_trigger_candle = None
 
@@ -1203,11 +1208,35 @@ class ITradingStrategy(bt.Strategy):
             'window_bar_start', 'window_top_limit', 'window_bottom_limit', 'window_expiry_bar',
             'window_breakout_level', 'signal_trigger_candle',
             'signal_detection_atr', 'signal_detection_bar',
-            'entry_window_start', 'breakout_target'
+            'entry_window_start', 'breakout_target',
+            'state_anchor_dt', 'state_anchor_bar'
         ]
         for key in keys:
             if key in state:
                 setattr(self, key, state[key])
+
+    def _rebase_live_state(self, dt):
+        """Translate stored bar indexes into this run's numbering.
+
+        Each live cycle replays a fixed-length frame, so len(self) does not advance between cycles.
+        """
+        current_bar = len(self)
+        if not self._live_state_rebased:
+            self._live_state_rebased = True
+            if self.state_anchor_dt is None or self.state_anchor_bar is None:
+                # State of unknown age: let any open window time out.
+                if self.window_expiry_bar is not None:
+                    self.window_expiry_bar = current_bar - 1
+            else:
+                anchor_dt = datetime.fromisoformat(self.state_anchor_dt)
+                elapsed = round((dt - anchor_dt).total_seconds() / 300.0)
+                shift = current_bar - elapsed - self.state_anchor_bar
+                for name in ('window_bar_start', 'window_expiry_bar', 'signal_detection_bar', 'entry_window_start'):
+                    value = getattr(self, name)
+                    if value is not None:
+                        setattr(self, name, value + shift)
+        self.state_anchor_dt = dt.isoformat()
+        self.state_anchor_bar = current_bar
 
     def _capture_live_state(self):
         """Capture minimal live state to continue across runner cycles."""
@@ -1227,6 +1256,8 @@ class ITradingStrategy(bt.Strategy):
             'signal_detection_bar': self.signal_detection_bar,
             'entry_window_start': self.entry_window_start,
             'breakout_target': self.breakout_target,
+            'state_anchor_dt': self.state_anchor_dt,
+            'state_anchor_bar': self.state_anchor_bar,
         }
 
     def _persist_live_state_snapshot(self):
@@ -1983,6 +2014,9 @@ class ITradingStrategy(bt.Strategy):
             self._lifecycle_debug(
                 f"next skip cutoff | dt={dt:%Y-%m-%d %H:%M:%S} <= cutoff={self.p.live_cutoff_dt:%Y-%m-%d %H:%M:%S}")
             return
+
+        if self.p.live_trading:
+            self._rebase_live_state(dt)
 
         current_close = float(self.data.close[0])
         self._tagged_print(

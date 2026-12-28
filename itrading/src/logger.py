@@ -145,6 +145,10 @@ class ITradingLogger:
         if self.logger:
             self.logger.error(self._format_msg(msg), exc_info=exc_info)
 
+    def critical(self, msg):
+        if self.logger:
+            self.logger.critical(self._format_msg(msg))
+
     def log_trade(self, trade_data: Dict):
         if not self.logger:
             return

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -13,6 +13,33 @@ TERMINAL_ORDER_STATES = {"FILLED", "CANCELLED", "INACTIVE", "API_CANCELLED", "RE
 SNAPSHOT_SCHEMA_VERSION = 1
 SNAPSHOT_TIMEZONE = "America/New_York"
 SNAPSHOT_TYPE = "5-minute instrument snapshot"
+
+
+@dataclass
+class TradeAgePolicy:
+    """Per-symbol stale-trade settings. Disabled unless max_trade_age_minutes or eod_tighten_time is set."""
+    max_trade_age_minutes: float = 0.0
+    stale_loss_action: str = "hold"
+    breakeven_plus_pips: float = 0.5
+    trail_distance_pips: float = 0.0
+    eod_tighten_time: str = ""  # "HH:MM" US/Eastern
+    pip_value: float = 0.0001
+    min_stop_distance_pips: float = 2.0
+
+    @classmethod
+    def from_params(cls, params: Dict[str, Any]) -> "TradeAgePolicy":
+        instrument = str(params.get("FOREX_INSTRUMENT", "") or "").upper()
+        default_pip = 0.01 if instrument.endswith("JPY") else 0.0001
+        action = str(params.get("stale_loss_action", "hold") or "hold").strip().lower()
+        return cls(
+            max_trade_age_minutes=max(float(params.get("max_trade_age_minutes", 0) or 0), 0.0),
+            stale_loss_action=action if action in ("hold", "close") else "hold",
+            breakeven_plus_pips=float(params.get("stale_breakeven_plus_pips", 0.5)),
+            trail_distance_pips=max(float(params.get("stale_trail_distance_pips", 0) or 0), 0.0),
+            eod_tighten_time=str(params.get("eod_tighten_time", "") or "").strip(),
+            pip_value=float((params.get("STRATEGY_PARAMS") or {}).get("forex_pip_value", default_pip)),
+            min_stop_distance_pips=max(float(params.get("stale_min_stop_distance_pips", 2.0)), 0.0),
+        )
 
 
 @dataclass
@@ -40,6 +67,19 @@ class LiveTradeState:
     net_pnl: Optional[float] = None
     status: str = "PENDING_SUBMIT"
     pending_exit_reason: Optional[str] = None
+    entry_exec_qty: float = 0.0
+    entry_exec_value: float = 0.0
+    # Cumulative exit fills per order id, tracked separately for executions and status callbacks.
+    exit_fills: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    adopted: bool = False
+
+    @property
+    def exit_filled_size(self) -> float:
+        return sum(max(f["exec_qty"], f["status_qty"]) for f in self.exit_fills.values())
+
+    @property
+    def remaining_size(self) -> float:
+        return max(self.filled_size - self.exit_filled_size, 0.0)
 
 
 class LiveLifecycleBridge:
@@ -54,6 +94,7 @@ class LiveLifecycleBridge:
         self.order_book: Dict[int, Dict[str, Any]] = {}
         # Track IB execIds already processed so reconciliation never double-counts.
         self._tracked_exec_ids: Set[str] = set()
+        self._commission_exec_ids: Set[str] = set()
         self.stats = {
             "trades": 0,
             "wins": 0,
@@ -100,6 +141,10 @@ class LiveLifecycleBridge:
                 "net_pnl": state.net_pnl,
                 "status": state.status,
                 "pending_exit_reason": state.pending_exit_reason,
+                "entry_exec_qty": state.entry_exec_qty,
+                "entry_exec_value": state.entry_exec_value,
+                "exit_fills": {k: dict(v) for k, v in state.exit_fills.items()},
+                "adopted": state.adopted,
             }
 
         return {
@@ -199,6 +244,10 @@ class LiveLifecycleBridge:
                         net_pnl=t.get("net_pnl"),
                         status=str(t.get("status", "PENDING_SUBMIT")),
                         pending_exit_reason=t.get("pending_exit_reason"),
+                        entry_exec_qty=float(t.get("entry_exec_qty", 0.0) or 0.0),
+                        entry_exec_value=float(t.get("entry_exec_value", 0.0) or 0.0),
+                        exit_fills=dict(t.get("exit_fills") or {}),
+                        adopted=bool(t.get("adopted", False)),
                     )
                     bridge.trades[trade_id] = state
                 except Exception as inner:
@@ -431,6 +480,49 @@ class LiveLifecycleBridge:
             f"[LIVE-BRIDGE] Bracket mapped {trade_id} | parent={state.parent_order_id} "
             f"tp={state.take_profit_order_id} sl={state.stop_loss_order_id}")
 
+    def adopt_bracket(
+        self,
+        symbol: str,
+        direction: str,
+        size: float,
+        parent_order_id: int,
+        take_profit_order_id: Optional[int],
+        stop_loss_order_id: Optional[int],
+        take_profit: float = 0.0,
+        stop_loss: float = 0.0,
+        entry_price: Optional[float] = None,
+        entry_filled: bool = True,
+        entry_time: Optional[datetime] = None,
+    ) -> str:
+        """Resume tracking a bracket that is already working at the broker (after a restart)."""
+        trade_id = f"LIVE-{self._next_trade_id:06d}"
+        self._next_trade_id += 1
+        state = LiveTradeState(
+            trade_id=trade_id,
+            symbol=symbol,
+            direction=direction,
+            intended_size=float(size),
+            stop_loss=float(stop_loss),
+            take_profit=float(take_profit),
+            decision_time=datetime.now(timezone.utc),
+            parent_order_id=int(parent_order_id),
+            take_profit_order_id=take_profit_order_id,
+            stop_loss_order_id=stop_loss_order_id,
+            entry_price=entry_price if entry_filled else None,
+            entry_time=entry_time if entry_filled else None,
+            filled_size=float(size) if entry_filled else 0.0,
+            status="OPEN" if entry_filled else "SUBMITTED",
+            adopted=True,
+        )
+        self.trades[trade_id] = state
+        for order_id in (parent_order_id, take_profit_order_id, stop_loss_order_id):
+            if order_id:
+                self.order_to_trade[int(order_id)] = trade_id
+        self.logger.warning(
+            f"[LIVE-BRIDGE] ADOPTED {trade_id} | {direction} {size} {symbol} parent={parent_order_id} "
+            f"tp={take_profit_order_id} sl={stop_loss_order_id} entry={entry_price}")
+        return trade_id
+
     def sync_order_metadata(
         self,
         trade_id: str,
@@ -523,6 +615,54 @@ class LiveLifecycleBridge:
             status="SUBMITTED",
         )
 
+    def mark_forced_exit(self, trade_id: str, reason: Optional[str]) -> None:
+        """Label (or with None, unlabel) a TP order that was re-priced to close the trade."""
+        state = self.trades.get(trade_id)
+        if state is not None and state.manual_exit_order_id is None:
+            state.pending_exit_reason = str(reason).upper() if reason else None
+
+    def evaluate_stale_trade(
+        self,
+        trade: LiveTradeState,
+        price: float,
+        now: datetime,
+        policy: TradeAgePolicy,
+        force_tighten: bool = False,
+    ) -> Optional[tuple]:
+        """Return ("MOVE_STOP", price), ("CLOSE", None) or None. Never loosens a stop."""
+        if (trade.status != "OPEN" or trade.remaining_size <= 0 or not trade.entry_price or price <= 0
+                or trade.manual_exit_order_id or trade.pending_exit_reason):
+            return None
+        opened = trade.entry_time or trade.decision_time
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        stale = (policy.max_trade_age_minutes > 0
+                 and (now - opened).total_seconds() >= policy.max_trade_age_minutes * 60)
+        if not stale and not force_tighten:
+            return None
+
+        sign = 1.0 if trade.direction == "LONG" else -1.0
+        pip = policy.pip_value
+        min_distance = policy.min_stop_distance_pips * pip
+        breakeven = trade.entry_price + sign * policy.breakeven_plus_pips * pip
+        current_stop = float(trade.stop_loss or 0.0)
+        protected = current_stop > 0 and sign * (current_stop - breakeven) >= -pip * 0.1
+
+        # A stop at breakeven is only valid while the market is comfortably beyond it.
+        if sign * (price - breakeven) < min_distance:
+            if stale and not protected and policy.stale_loss_action == "close":
+                return ("CLOSE", None)
+            return None
+
+        candidate = breakeven
+        if policy.trail_distance_pips > 0:
+            trail = price - sign * policy.trail_distance_pips * pip
+            candidate = sign * max(sign * candidate, sign * trail)
+        candidate = sign * min(sign * candidate, sign * (price - sign * min_distance))
+        if current_stop > 0 and sign * (candidate - current_stop) < 0.5 * pip:
+            return None
+        return ("MOVE_STOP", candidate)
+
     def update_trade_protection(
         self,
         trade_id: str,
@@ -610,37 +750,36 @@ class LiveLifecycleBridge:
         )
 
         fill_price = float(avg_fill_price or last_fill_price or 0.0)
+        filled_qty = float(filled or 0.0)
+        exit_reason = self._exit_reason_for_order(trade, order_id)
 
-        if order_id == trade.parent_order_id and normalized_status == "FILLED":
-            self._mark_entry_filled(trade, fill_price, float(filled or trade.intended_size))
-            return
+        # IB reports partial fills as SUBMITTED/CANCELLED with filled > 0 (cumulative per order).
+        if order_id == trade.parent_order_id:
+            if normalized_status == "FILLED" and filled_qty <= 0:
+                filled_qty = trade.intended_size
+            if filled_qty > 0:
+                self._record_entry_fill(trade, fill_price, filled_qty)
+        elif exit_reason:
+            if normalized_status == "FILLED" and filled_qty <= 0:
+                filled_qty = trade.filled_size or trade.intended_size
+            if filled_qty > 0:
+                self._record_exit_fill(trade, order_id, fill_price, filled_qty, exit_reason, from_execution=False)
 
-        if order_id in (trade.take_profit_order_id, trade.stop_loss_order_id, trade.manual_exit_order_id) and normalized_status == "FILLED":
-            if order_id == trade.take_profit_order_id:
-                reason = "TAKE_PROFIT"
-            elif order_id == trade.stop_loss_order_id:
-                reason = "STOP_LOSS"
-            else:
-                reason = str(trade.pending_exit_reason or "MANUAL_EXIT").upper()
-            fill_qty = float(filled or trade.filled_size or trade.intended_size)
-            self._mark_exit_filled(trade, fill_price, fill_qty, reason)
+        if normalized_status == "FILLED":
             return
 
         if normalized_status in TERMINAL_ORDER_STATES and trade.status not in {"CLOSED", "CANCELLED", "REJECTED"}:
-            if normalized_status == "REJECTED":
-                if order_id == trade.manual_exit_order_id and trade.entry_price is not None:
-                    trade.status = "OPEN"
-                    trade.manual_exit_order_id = None
-                    trade.pending_exit_reason = None
-                else:
-                    trade.status = "REJECTED"
-            elif normalized_status in {"CANCELLED", "API_CANCELLED", "INACTIVE"}:
-                if order_id == trade.manual_exit_order_id and trade.entry_price is not None:
-                    trade.status = "OPEN"
-                    trade.manual_exit_order_id = None
-                    trade.pending_exit_reason = None
-                elif order_id == trade.parent_order_id or trade.entry_price is None:
-                    trade.status = "CANCELLED"
+            has_fills = trade.filled_size > 0 or bool(trade.exit_fills)
+            if order_id == trade.manual_exit_order_id and has_fills:
+                trade.status = "OPEN"
+                trade.manual_exit_order_id = None
+                trade.pending_exit_reason = None
+            elif not has_fills:
+                trade.status = "REJECTED" if normalized_status == "REJECTED" else "CANCELLED"
+            elif normalized_status == "REJECTED":
+                self.logger.error(
+                    f"[LIVE-BRIDGE] Order {order_id} rejected while {trade.trade_id} holds a position; "
+                    f"verify protection in TWS.")
 
     def on_execution(
         self,
@@ -694,22 +833,34 @@ class LiveLifecycleBridge:
         )
 
         if commission not in (None, 0, 0.0):
-            self._apply_trade_commission(trade, float(commission))
+            self.on_commission(order_id, commission, normalized_exec_id)
 
-        if order_id == trade.parent_order_id and trade.entry_price is None:
-            self._mark_entry_filled(trade, price, quantity)
+        qty = abs(float(quantity or 0.0))
+        fill_price = float(price or 0.0)
+        if qty <= 0 or fill_price <= 0:
             return
 
-        if order_id == trade.take_profit_order_id and trade.status != "CLOSED":
-            self._mark_exit_filled(trade, price, quantity, "TAKE_PROFIT")
+        if order_id == trade.parent_order_id:
+            trade.entry_exec_qty += qty
+            trade.entry_exec_value += qty * fill_price
+            self._record_entry_fill(trade, trade.entry_exec_value / trade.entry_exec_qty, trade.entry_exec_qty)
             return
 
-        if order_id == trade.stop_loss_order_id and trade.status != "CLOSED":
-            self._mark_exit_filled(trade, price, quantity, "STOP_LOSS")
-            return
+        exit_reason = self._exit_reason_for_order(trade, order_id)
+        if exit_reason:
+            self._record_exit_fill(trade, order_id, fill_price, qty, exit_reason, from_execution=True)
 
-        if order_id == trade.manual_exit_order_id and trade.status != "CLOSED":
-            self._mark_exit_filled(trade, price, quantity, str(trade.pending_exit_reason or "MANUAL_EXIT").upper())
+    def on_commission(self, order_id: Optional[int], commission: Optional[float], exec_id: Optional[str] = None) -> None:
+        """Apply a commission report once per execution id."""
+        trade = self._get_trade_by_order_id(order_id) if order_id is not None else None
+        if trade is None or commission is None or not 0 < abs(float(commission)) <= 1e9:
+            return
+        key = str(exec_id or "").strip()
+        if key:
+            if key in self._commission_exec_ids:
+                return
+            self._commission_exec_ids.add(key)
+        self._apply_trade_commission(trade, float(commission))
 
     def ingest_execution_orders(self, fills: List[Any], symbol: str) -> int:
         """Backfill order_book with execution-derived FILLED orders for today's visibility."""
@@ -845,7 +996,8 @@ class LiveLifecycleBridge:
             "registered": int(len(self.trades)),
             "entries_filled": int(sum(1 for t in self.trades.values() if t.entry_price is not None)),
             "closed_trades": int(sum(1 for t in self.trades.values() if t.status == "CLOSED")),
-            "open_trades": int(sum(1 for t in self.trades.values() if t.status in {"OPEN", "SUBMITTED", "PENDING_SUBMIT"})),
+            "open_trades": int(sum(
+                1 for t in self.trades.values() if t.status in {"OPEN", "SUBMITTED", "PENDING_SUBMIT", "EXITING"})),
             "win_rate": (wins / trade_count * 100.0) if trade_count else 0.0,
             "profit_factor": (gross_profit / gross_loss) if gross_loss > 0 else float("inf"),
             "commissions": commission_total,
@@ -1053,26 +1205,43 @@ class LiveLifecycleBridge:
             return None
         return self.trades.get(trade_id)
 
-    def _mark_entry_filled(self, trade: LiveTradeState, fill_price: float, fill_qty: float) -> None:
-        if trade.entry_price is not None:
-            return
+    @staticmethod
+    def _exit_reason_for_order(trade: LiveTradeState, order_id: int) -> Optional[str]:
+        if order_id == trade.take_profit_order_id:
+            if trade.pending_exit_reason and trade.manual_exit_order_id is None:
+                return str(trade.pending_exit_reason).upper()
+            return "TAKE_PROFIT"
+        if order_id == trade.stop_loss_order_id:
+            return "STOP_LOSS"
+        if order_id == trade.manual_exit_order_id:
+            return str(trade.pending_exit_reason or "MANUAL_EXIT").upper()
+        return None
 
-        if fill_price <= 0:
+    def _record_entry_fill(self, trade: LiveTradeState, avg_price: float, cumulative_qty: float) -> None:
+        """Apply a cumulative entry fill. Safe to call repeatedly from status and execution events."""
+        if avg_price <= 0:
             self.logger.warning(f"[LIVE-BRIDGE] Entry fill ignored (invalid price) for {trade.trade_id}")
             return
+        cumulative_qty = abs(float(cumulative_qty))
+        if cumulative_qty < trade.filled_size:
+            return
 
-        trade.entry_time = datetime.now(timezone.utc)
-        trade.entry_price = float(fill_price)
-        trade.filled_size = abs(float(fill_qty or trade.intended_size))
-        trade.status = "OPEN"
+        increased = cumulative_qty > trade.filled_size
+        trade.filled_size = cumulative_qty
+        trade.entry_price = float(avg_price)
+        trade.entry_time = trade.entry_time or datetime.now(timezone.utc)
+        if trade.status in {"PENDING_SUBMIT", "SUBMITTED", "CANCELLED", "REJECTED"}:
+            trade.status = "OPEN"
+        if not increased:
+            return
         if trade.parent_order_id:
             self._upsert_order_record(
                 int(trade.parent_order_id),
                 trade_id=trade.trade_id,
                 symbol=trade.symbol,
-                status='FILLED',
+                status='FILLED' if trade.filled_size >= trade.intended_size else None,
                 filled=trade.filled_size,
-                remaining=0.0,
+                remaining=max(trade.intended_size - trade.filled_size, 0.0),
                 avg_fill_price=trade.entry_price,
                 last_fill_price=trade.entry_price,
             )
@@ -1080,21 +1249,52 @@ class LiveLifecycleBridge:
         self.logger.info(
             f"[LIVE-BRIDGE] ENTRY FILLED {trade.trade_id} | {trade.direction} {trade.filled_size} {trade.symbol} "
             f"@ {trade.entry_price:.5f}")
+        self._try_close(trade)
+
+    def _record_exit_fill(
+        self, trade: LiveTradeState, order_id: int, price: float, qty: float, reason: str, from_execution: bool
+    ) -> None:
+        if trade.status == "CLOSED":
+            return
+        if price <= 0:
+            self.logger.warning(f"[LIVE-BRIDGE] Exit fill ignored (invalid price) for {trade.trade_id}")
+            return
+        record = trade.exit_fills.setdefault(
+            str(order_id), {"exec_qty": 0.0, "exec_value": 0.0, "status_qty": 0.0, "status_value": 0.0})
+        if from_execution:
+            record["exec_qty"] += qty
+            record["exec_value"] += qty * price
+        elif qty >= record["status_qty"]:
+            record["status_qty"] = qty
+            record["status_value"] = qty * price
+        trade.exit_reason = reason
+        self._try_close(trade)
+
+    def _try_close(self, trade: LiveTradeState) -> None:
+        """Close the trade only once exit fills cover the whole filled entry."""
+        exited = trade.exit_filled_size
+        if trade.status == "CLOSED" or exited <= 0:
+            return
+        if trade.filled_size <= 0:
+            self.logger.warning(f"[LIVE-BRIDGE] Exit fill before entry fill for {trade.trade_id}; waiting for entry.")
+            return
+        if exited < trade.filled_size - 1e-6:
+            self.logger.warning(
+                f"[LIVE-BRIDGE] PARTIAL EXIT {trade.trade_id} | exited={exited} remaining={trade.remaining_size}")
+            return
+        if trade.entry_price is None:
+            # Adopted after a restart with no entry execution available: P&L cannot be computed.
+            trade.status = "CANCELLED"
+            self.logger.warning(f"[LIVE-BRIDGE] {trade.trade_id} exited; entry price unknown, P&L not recorded.")
+            return
+
+        value = sum(
+            f["exec_value"] if f["exec_qty"] >= f["status_qty"] else f["status_value"]
+            for f in trade.exit_fills.values())
+        self._mark_exit_filled(trade, value / exited, exited, trade.exit_reason or "MANUAL_EXIT")
 
     def _mark_exit_filled(self, trade: LiveTradeState, fill_price: float, fill_qty: float, reason: str) -> None:
         if trade.status == "CLOSED":
-            return
-
-        if trade.entry_price is None:
-            # Rare race-condition fallback: if child fills before parent status seen.
-            self.logger.warning(
-                f"[LIVE-BRIDGE] Exit before entry observed for {trade.trade_id}; forcing entry price from stop/tp context.")
-            trade.entry_price = trade.entry_price or trade.take_profit if reason == "STOP_LOSS" else trade.stop_loss
-            trade.entry_time = trade.entry_time or datetime.now(timezone.utc)
-            trade.filled_size = abs(float(fill_qty or trade.intended_size))
-
-        if fill_price <= 0:
-            self.logger.warning(f"[LIVE-BRIDGE] Exit fill ignored (invalid price) for {trade.trade_id}")
             return
 
         trade.exit_time = datetime.now(timezone.utc)
