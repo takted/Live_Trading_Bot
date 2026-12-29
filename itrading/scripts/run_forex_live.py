@@ -103,6 +103,17 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
             f"protection left in place. Reconcile in TWS.")
         return False
 
+    # Exits of a position the bot has no record of are left alone, in case that position is real.
+    preserved = set()
+    if position is not None and not _eod_protected_trade_ids:
+        exit_action = 'SELL' if position['qty'] > 0 else 'BUY'
+        parent_ids = {o.get('parent_id') for o in open_orders}
+        preserved = {
+            o.get('order_id') for o in open_orders
+            if o.get('action') == exit_action and o.get('order_id') not in parent_ids
+        }
+    open_orders = [o for o in open_orders if o.get('order_id') not in preserved]
+
     for order_info in open_orders:
         order_id = order_info.get('order_id')
         if order_id is None:
@@ -119,7 +130,8 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
 
     # A market order sent while TP/SL are still working could later reverse the position.
     if open_orders and not await _wait_until(
-            lambda: ib.isConnected() and not _get_open_orders_for_instrument(instrument),
+            lambda: ib.isConnected() and all(
+                o.get('order_id') in preserved for o in _get_open_orders_for_instrument(instrument)),
             _EOD_CANCEL_TIMEOUT_SECONDS):
         logger.error(
             f"[EOD-FLAT] Cancellation not confirmed for {instrument}; no market order sent. Will retry.")
@@ -148,20 +160,19 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
                 available -= quantity
                 action = 'SELL' if trade.direction == 'LONG' else 'BUY'
                 closes.append((Forex(instrument), action, quantity, trade))
-    elif position is not None:
-        action = 'SELL' if position['qty'] > 0 else 'BUY'
-        closes.append((position['contract'], action, abs(position['qty']), None))
 
     if not closes:
         if position is not None:
-            logger.warning(
-                f"[EOD-FLAT] {instrument} positions() still shows {position['qty']} but the ledger is flat; "
-                f"verify in TWS.")
+            # positions() alone is never traded: IBKR virtual FX lines can show exposure that isn't there.
+            logger.critical(
+                f"[EOD-FLAT] {instrument} UNTRACKED position {position['qty']}: no bot trade accounts for it. "
+                f"Not trading it; check cash balances and orders in TWS.")
         _eod_protected_trade_ids.clear()
         return True
 
     for contract, action, quantity, bridge_trade in closes:
         if hasattr(contract, 'exchange'):
+            
             contract.exchange = 'IDEALPRO'
         order = Order()
         order.action = action
@@ -1744,6 +1755,11 @@ async def _manage_gbpusd_dynamic_exits(params: dict, current_price: float, curre
     if trade is None or _safe_float(getattr(trade, 'entry_price', 0.0), 0.0) <= 0:
         return False
 
+    if (position['qty'] > 0) != (str(trade.direction).upper() == 'LONG'):
+        logger.critical(
+            f"[GBPUSD-EXIT] Broker position {position['qty']} opposes {trade.trade_id}; not acting. Check TWS.")
+        return False
+
     if int(getattr(trade, 'manual_exit_order_id', 0) or 0) > 0:
         logger.info(f"[GBPUSD-EXIT] Manual exit already pending for {trade.trade_id}; skipping new analysis this cycle.")
         return True
@@ -1800,7 +1816,11 @@ async def _manage_gbpusd_dynamic_exits(params: dict, current_price: float, curre
                 _cancel_open_order_for_instrument(instrument, int(trade.stop_loss_order_id))
 
             exit_action = 'SELL' if is_long else 'BUY'
-            exit_qty = float(int(max(_safe_float(position.get('abs_qty', 0.0), 0.0), 1.0)))
+            open_qty = _safe_float(position.get('abs_qty', 0.0), 0.0)
+            remaining = _safe_float(getattr(trade, 'remaining_size', 0.0), 0.0)
+            if remaining > 0:
+                open_qty = min(open_qty, remaining)
+            exit_qty = float(int(max(open_qty, 1.0)))
             exit_tif = str(params.get('IB_PARENT_TIF', DEFAULT_IB_PARENT_TIF) or DEFAULT_IB_PARENT_TIF).strip().upper() or DEFAULT_IB_PARENT_TIF
             contract = position.get('contract') or Forex(instrument)
             manual_exit_order_id = ib.client.getReqId()
@@ -2261,7 +2281,7 @@ async def _fetch_restart_repair_market_context(contract: Any, params: dict) -> t
     return latest_close, atr_now
 
 
-async def _repair_expired_day_exit_orders_on_restart(params: dict) -> None:
+async def _repair_expired_day_exit_orders_on_restart(params: dict, allow_untracked: bool = False) -> None:
     """Startup plugin: recreate missing DAY LMT/STP exits for an already-open net FX position."""
     enabled = bool(params.get('ENABLE_RESTART_DAY_EXIT_REPAIR', DEFAULT_ENABLE_RESTART_DAY_EXIT_REPAIR))
     instrument = str(params.get('FOREX_INSTRUMENT', DEFAULT_FOREX_INSTRUMENT)).strip().upper()
@@ -2308,6 +2328,17 @@ async def _repair_expired_day_exit_orders_on_restart(params: dict) -> None:
         logger.info(
             f"[EXIT-REPAIR] {instrument}: existing {exit_action} LMT/STP exits are already active. No repair needed.")
         return
+
+    if not allow_untracked:
+        tracked = sum(
+            t.remaining_size if t.direction == 'LONG' else -t.remaining_size
+            for t in (live_lifecycle_bridge.trades.values() if live_lifecycle_bridge is not None else [])
+            if t.symbol.upper() == instrument and t.status not in {'CLOSED', 'CANCELLED', 'REJECTED'})
+        if abs(tracked - position['qty']) > 0.5:
+            logger.critical(
+                f"[EXIT-REPAIR] {instrument} UNTRACKED position {position['qty']} (bot trades: {tracked}). "
+                f"Placing no orders; check TWS, or run repair_day_exits_once.py if the position is real.")
+            return
 
     price_mode = str(params.get('RESTART_DAY_EXIT_REPAIR_PRICE_MODE', DEFAULT_RESTART_DAY_EXIT_REPAIR_PRICE_MODE) or '').strip().upper()
     if price_mode not in {'ATR_MARKET', 'SNAPSHOT'}:

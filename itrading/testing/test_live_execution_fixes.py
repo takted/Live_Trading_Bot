@@ -150,6 +150,21 @@ class DuplicateGuardTests(unittest.TestCase):
             self.assertEqual(runner._count_active_live_bridge_trades_for_pair('USDCHF'), 1)
 
 
+class UntrackedPositionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_repair_places_nothing(self):
+        ib = MagicMock()
+        position = {'qty': -5000.0, 'abs_qty': 5000.0, 'side': 'SHORT', 'avg_cost': 0.86465}
+        with patch.object(runner, 'ib', ib), \
+                patch.object(runner, 'live_lifecycle_bridge', LiveLifecycleBridge(MagicMock())), \
+                patch.object(runner, '_get_open_orders_for_instrument', lambda _: []), \
+                patch.object(runner, '_get_net_position_for_forex_pair', lambda _: position):
+            await runner._repair_expired_day_exit_orders_on_restart(
+                dict(PARAMS, ENABLE_RESTART_DAY_EXIT_REPAIR=True))
+
+        ib.qualifyContractsAsync.assert_not_called()
+        ib.placeOrder.assert_not_called()
+
+
 class EodFlattenTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         runner._eod_protected_trade_ids.clear()
@@ -175,6 +190,21 @@ class EodFlattenTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(runner, '_get_net_position_for_forex_pair', lambda _: position), \
                 patch.object(runner, '_EOD_CANCEL_TIMEOUT_SECONDS', 0.0):
             return await runner._graceful_flatten_positions_and_orders('USDCHF', PARAMS)
+
+    async def test_untracked_position_is_never_traded_and_keeps_its_exits(self):
+        self.bridge.trades.clear()
+        # 300 is a resting entry; 301 would be the exit of the SHORT that positions() reports.
+        self.working = [order_row(300, 'LMT', parent_id=0, action='SELL'),
+                        order_row(301, 'STP', parent_id=0, action='BUY')]
+        self.ib.openOrders.return_value = [SimpleNamespace(orderId=300), SimpleNamespace(orderId=301)]
+        self.ib.cancelOrder.side_effect = lambda order: self.working.pop(0)
+
+        result = await self.flatten(
+            cancel_works=False, position={'qty': -5000.0, 'contract': SimpleNamespace(exchange='')})
+
+        self.assertTrue(result)
+        self.ib.placeOrder.assert_not_called()
+        self.assertEqual([c.args[0].orderId for c in self.ib.cancelOrder.call_args_list], [300])
 
     async def test_no_market_order_until_cancel_confirmed(self):
         self.assertFalse(await self.flatten(cancel_works=False))

@@ -143,7 +143,7 @@ async def _run_once(args: argparse.Namespace) -> int:
         logger.info("[REPAIR-ONLY] Connected to IB")
         _setup_ib_lifecycle_handlers()
 
-        await _repair_expired_day_exit_orders_on_restart(params)
+        await _repair_expired_day_exit_orders_on_restart(params, allow_untracked=True)
 
         open_orders = _get_open_orders_for_instrument(instrument)
         logger.info(f"[REPAIR-ONLY] open orders after repair attempt ({instrument}): {len(open_orders)}")
