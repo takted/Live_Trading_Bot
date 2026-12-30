@@ -38,7 +38,7 @@
     "short_pullback_max_candles": 2,
     "long_entry_window_periods": 4,
     "short_entry_window_periods": 7,
-    "use_time_range_filter": false,
+    "use_time_range_filter": true,
     "entry_start_hour": 0,
     "entry_start_minute": 0,
     "entry_end_hour": 9,

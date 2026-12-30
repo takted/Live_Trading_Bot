@@ -48,10 +48,86 @@ async def _wait_until(predicate, timeout_seconds: float, poll_seconds: float = 0
     return True
 
 
+_DEAD_ORDER_STATUSES = {'Cancelled', 'ApiCancelled', 'Inactive'}
+
+
+async def _restore_protective_stop(instrument: str, params: dict, trade, quantity: float) -> bool:
+    """Put a stop back under a position whose exit failed. True only if the broker confirms it."""
+    alert = f"[EOD-PROTECT] {instrument} {trade.trade_id} qty={quantity}:"
+    if quantity <= 0:
+        return False
+    if ib is None or not ib.isConnected():
+        logger.critical(f"{alert} disconnected; protection UNCONFIRMED. Check TWS immediately.")
+        return False
+
+    action = 'SELL' if trade.direction == 'LONG' else 'BUY'
+    working = [o for o in _get_open_orders_for_instrument(instrument) if o.get('action') == action]
+    stops = [o for o in working if o['order_type'].startswith('STP') and o.get('remaining', 0.0) >= quantity]
+    if any(o.get('status') != 'PENDINGCANCEL' for o in stops):
+        logger.warning(f"{alert} a protective stop is still working.")
+        return True
+    if stops:
+        logger.critical(f"{alert} stop cancel still pending; protection UNCONFIRMED. Check TWS immediately.")
+        return False
+    # A second exit beside one that can fill at once could reverse the position.
+    if any(o['order_type'] == 'MKT' or (
+            o['order_id'] == trade.take_profit_order_id and trade.pending_exit_reason) for o in working):
+        logger.critical(f"{alert} a close order may still be working; NO stop placed. Check TWS immediately.")
+        return False
+    price = round(float(trade.stop_loss or 0.0), _safe_int(params.get('PRICE_PRECISION', 5), 5))
+    if price <= 0:
+        logger.critical(f"{alert} original stop price unknown; position UNPROTECTED. Check TWS immediately.")
+        return False
+
+    order = Order()
+    order.action = action
+    order.orderType = 'STP'
+    order.auxPrice = price
+    order.totalQuantity = quantity
+    order.tif = 'GTC'  # a DAY stop would expire at 17:00 ET with the position still open
+    order.orderId = ib.client.getReqId()
+    resting = next((o for o in ib.openOrders() if o.orderId == trade.take_profit_order_id
+                    and any(w['order_id'] == o.orderId for w in working)), None)
+    if resting is not None and getattr(resting, 'ocaGroup', ''):
+        order.ocaGroup, order.ocaType = resting.ocaGroup, resting.ocaType
+    try:
+        placed = ib.placeOrder(Forex(instrument), order)
+    except Exception as exc:
+        logger.critical(f"{alert} stop placement failed ({exc}); position UNPROTECTED. Check TWS immediately.")
+        return False
+
+    trade.stop_loss_order_id = order.orderId
+    live_lifecycle_bridge.order_to_trade[order.orderId] = trade.trade_id
+    live_lifecycle_bridge.mark_forced_exit(trade.trade_id, None)
+    await _wait_until(
+        lambda: placed.orderStatus.status in {'PreSubmitted', 'Submitted', 'Filled'} | _DEAD_ORDER_STATUSES,
+        _EOD_CANCEL_TIMEOUT_SECONDS)
+    status = placed.orderStatus.status
+    confirmed = ib.isConnected() and status in {'PreSubmitted', 'Submitted', 'Filled'}
+    logger.critical(
+        f"{alert} restored GTC stop {action} @ {price} orderId={order.orderId} status={status}: "
+        + ('CONFIRMED.' if confirmed else 'UNCONFIRMED. Check TWS immediately.')
+        + ' Before closing manually, stop the bot and cancel this stop.')
+    return confirmed
+
+
+async def _cancel_unfilled_close(placed) -> bool:
+    """True once the broker confirms an unfilled close order can no longer fill."""
+    if placed.orderStatus.status not in {'Cancelled', 'ApiCancelled'}:
+        try:
+            ib.cancelOrder(placed.order)
+        except Exception as exc:
+            logger.warning(f"[EOD-FLAT] Failed to cancel unfilled close order: {exc}")
+    await _wait_until(
+        lambda: placed.orderStatus.status in _DEAD_ORDER_STATUSES | {'Filled'}, _EOD_CANCEL_TIMEOUT_SECONDS)
+    return ib.isConnected() and placed.orderStatus.status in _DEAD_ORDER_STATUSES | {'Filled'}
+
+
 async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) -> bool:
     """Cancel working orders, then close the position at market.
 
-    Returns False only when nothing was submitted and it is safe to retry.
+    A protective stop is restored whenever the close fails after protection was cancelled.
+    Returns False when no close order can still fill and it is safe to retry.
     """
     if ib is None or not ib.isConnected():
         logger.warning(f"[EOD-FLAT] IB not connected, cannot flatten {instrument}")
@@ -135,6 +211,8 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
             _EOD_CANCEL_TIMEOUT_SECONDS):
         logger.error(
             f"[EOD-FLAT] Cancellation not confirmed for {instrument}; no market order sent. Will retry.")
+        for trade in active_protected():
+            await _restore_protective_stop(instrument, params, trade, trade.remaining_size)
         return False
 
     # Re-read after cancellation: children may have filled while the cancel was in flight.
@@ -170,6 +248,7 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
         _eod_protected_trade_ids.clear()
         return True
 
+    retry_safe = False
     for contract, action, quantity, bridge_trade in closes:
         if hasattr(contract, 'exchange'):
             
@@ -188,14 +267,29 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
             placed = ib.placeOrder(contract, order)
         except Exception as exc:
             logger.critical(f"[EOD-FLAT] Market {action} {quantity} {instrument} failed: {exc}. Verify in TWS.")
+            await _restore_protective_stop(instrument, params, bridge_trade, quantity)
+            retry_safe = True
             continue
         logger.info(f"[EOD-FLAT] Placed market {action} to flatten {instrument} qty={quantity}")
 
-        if not await _wait_until(lambda: placed.orderStatus.status == 'Filled', _EOD_FILL_TIMEOUT_SECONDS):
+        await _wait_until(
+            lambda: placed.orderStatus.status in _DEAD_ORDER_STATUSES | {'Filled'}, _EOD_FILL_TIMEOUT_SECONDS)
+        if placed.orderStatus.status == 'Filled':
+            continue
+        logger.critical(
+            f"[EOD-FLAT] Close order {order.orderId} not filled (status={placed.orderStatus.status}).")
+        if not await _cancel_unfilled_close(placed):
             logger.critical(
-                f"[EOD-FLAT] Fill NOT confirmed for order {order.orderId} "
-                f"(status={placed.orderStatus.status}). Not resubmitting; verify {instrument} in TWS.")
+                f"[EOD-PROTECT] {instrument} {bridge_trade.trade_id}: close order {order.orderId} cancel "
+                f"UNCONFIRMED; no stop placed and protection UNCONFIRMED. Check TWS immediately.")
+            continue
+        if placed.orderStatus.status != 'Filled':
+            unfilled = quantity - _safe_float(getattr(placed.orderStatus, 'filled', 0.0), 0.0)
+            await _restore_protective_stop(instrument, params, bridge_trade, unfilled)
+            retry_safe = True
 
+    if retry_safe:
+        return False
     _eod_protected_trade_ids.clear()
     return True
 
@@ -486,6 +580,9 @@ active_forex_instrument = os.getenv('ITRADING_FOREX_INSTRUMENT', '').strip().upp
 last_strategy_broker_snapshot: Optional[dict] = None
 last_strategy_instrument_nlv: Optional[dict] = None
 last_loaded_params: Optional[dict] = None
+# Optional callable(params, now_utc) -> bool set by session runners to veto new entries.
+entry_guard = None
+_STALE_BAR_RESUBSCRIBE_SECONDS = 300
 bars_report_file = None
 bars_report_path: Optional[Path] = None
 bars_report_lock = threading.Lock()
@@ -2784,6 +2881,10 @@ def load_params():
     policy = _load_portfolio_policy(config_dir)
     normalized = _apply_portfolio_policy(normalized, policy)
 
+    client_id_override = os.getenv('ITRADING_IB_CLIENT_ID', '').strip()
+    if client_id_override:
+        normalized['IB_CLIENT_ID'] = int(client_id_override)
+
     logger.info(f"Loading parameters from: {params_path}")
     strategy_params = normalized.get('STRATEGY_PARAMS', {})
     logger.info(
@@ -2800,6 +2901,9 @@ def load_params():
 async def execute_live_trade(contract, signal, params):
     """Translates a strategy signal into a live bracket order."""
     logger.info(f"Executing live trade for signal: {signal}")
+    if entry_guard is not None and not entry_guard(params, datetime.now(timezone.utc)):
+        logger.info("Skipping order: outside the session entry window.")
+        return
     try:
         parent_order_id = ib.client.getReqId()
         price_precision = params.get('PRICE_PRECISION', 5)
@@ -3219,8 +3323,12 @@ async def run_historical_analysis(params):
     logger.info("Historical warm-up complete. A trade report has been generated.")
     return True
 
-async def run_bot():
-    """Core logic: connect, run historical analysis, then switch to live trading."""
+async def run_bot(session=None):
+    """Core logic: connect, run historical analysis, then switch to live trading.
+
+    With a session (see run_fx_pair.py) the loop reconnects after disconnects and runs
+    until the session reports it is finished.
+    """
     global last_live_processed_dt, live_strategy_state, live_lifecycle_bridge, last_bt_cycle_summary
     global last_live_bar_received_at, live_bar_count
     global active_strategy_class, active_strategy_label
@@ -3274,7 +3382,10 @@ async def run_bot():
     # Update pip_value from current config in case it changed.
     live_lifecycle_bridge.pip_value = float(pip_value)
 
-    await ib.connectAsync(params['IB_HOST'], params['IB_PORT'], clientId=params['IB_CLIENT_ID'])
+    if session is None:
+        await ib.connectAsync(params['IB_HOST'], params['IB_PORT'], clientId=params['IB_CLIENT_ID'])
+    elif not await session.connect(params):
+        return
     logger.info("✅ Connected to Interactive Brokers")
     _setup_ib_lifecycle_handlers()
 
@@ -3333,8 +3444,17 @@ async def run_bot():
     except Exception as exc:
         logger.error(f"[LIVE-BRIDGE] Could not adopt working brackets: {exc}")
 
-    if not await run_historical_analysis(params):
-        return
+    if session is None:
+        if not await run_historical_analysis(params):
+            return
+    else:
+        if not await session.prepare(params, fills):
+            return
+        # A failed warm-up must not end the session: any open position still needs the EOD flatten.
+        try:
+            await run_historical_analysis(params)
+        except Exception as exc:
+            logger.error(f"Warm-up failed; no new signals this session: {exc}", exc_info=True)
 
     # Start live processing strictly AFTER the historical warm-up horizon.
     # This prevents first live cycle from replaying historical bars and emitting stale signals.
@@ -3355,7 +3475,8 @@ async def run_bot():
     )
     if qualified_live is None:
         logger.error(f"Failed to qualify live contract for {params['FOREX_INSTRUMENT']}. Exiting run loop.")
-        return
+        if session is None:
+            return
     logger.info(
         f"Qualified live contract: {getattr(contract, 'symbol', '')}/{getattr(contract, 'currency', '')} "
         f"secType={getattr(contract, 'secType', '')} exchange={getattr(contract, 'exchange', '')}")
@@ -3388,8 +3509,29 @@ async def run_bot():
 
     try:
         management_state: dict = {}
-        while ib.isConnected():
-            await _run_order_management_cycle(params, management_state, datetime.now(timezone.utc))
+        while session is not None or ib.isConnected():
+            if session is None:
+                await _run_order_management_cycle(params, management_state, datetime.now(timezone.utc))
+            else:
+                if not ib.isConnected():
+                    live_bars = None
+                    if await session.reconnect(params):
+                        live_bar_count = 0
+                        live_bars = _subscribe_realtime_bars(current_live_source)
+                        subscription_started_at = datetime.now(timezone.utc)
+                if await session.tick(params):
+                    break
+                if not ib.isConnected():
+                    await asyncio.sleep(1)
+                    continue
+                if live_bar_count and (datetime.now(timezone.utc) - last_live_bar_received_at
+                                       ).total_seconds() > _STALE_BAR_RESUBSCRIBE_SECONDS:
+                    logger.warning("Live bars are stale; re-subscribing.")
+                    if live_bars:
+                        ib.cancelRealTimeBars(live_bars)
+                    live_bar_count = 0
+                    live_bars = _subscribe_realtime_bars(current_live_source)
+                    subscription_started_at = datetime.now(timezone.utc)
 
             # Watchdog: if no bars arrive shortly after subscription, switch source and retry.
             if live_bar_count == 0:
@@ -3409,7 +3551,7 @@ async def run_bot():
     except asyncio.CancelledError:
         logger.info("run_bot loop cancelled.")
     finally:
-        if live_bars:
+        if live_bars and ib.isConnected():
             ib.cancelRealTimeBars(live_bars)
             logger.info("Real-time bars subscription cancelled.")
 
@@ -3439,10 +3581,10 @@ async def run_bot():
             # Persist final state so the next session picks it up.
             _save_snapshot_5_minutes(params=params)
 
-async def main():
+async def main(session=None):
     """Main entry point with graceful shutdown."""
     try:
-        await run_bot()
+        await run_bot(session)
     except asyncio.CancelledError:
         logger.info("Main bot operation cancelled.")
     except Exception as e:
