@@ -1,4 +1,6 @@
 """Offline tests for run_historical_replay (no TWS, no live logs)."""
+import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -99,6 +101,21 @@ class TradingHoursTests(unittest.TestCase):
         for hour, expected in ((23, True), (0, True), (6, True), (7, False), (12, False)):
             self.assertEqual(expected, self._captured(day.replace(hour=hour), (21, 0), (6, 0)), hour)
         self.assertTrue(self._captured(day.replace(hour=12), (21, 0), (6, 0), enabled=False))
+
+
+class AtrChangeParityTests(unittest.TestCase):
+    def test_filters_never_see_previous_trades_atr_change(self):
+        class Strategy:
+            entry_atr_increment = 0.5  # left over from an earlier entry
+
+            def _validate_all_entry_filters(self):
+                return self.entry_atr_increment is None
+
+            _validate_all_short_entry_filters = _validate_all_entry_filters
+
+        probe = type('Probe', (replay.ReplayCaptureMixin, Strategy), {})
+        for name in ('_validate_all_entry_filters', '_validate_all_short_entry_filters'):
+            self.assertTrue(getattr(probe(), name)())
 
 
 class DispatchTests(unittest.TestCase):
@@ -216,6 +233,81 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(0, code)
             self.assertEqual(1, len(list(Path(tmp, 'USDCHF').glob('replay_report_USDCHF_*.txt'))))
         self.assertEqual(before, listing())
+
+
+class CandidateTests(unittest.TestCase):
+    CONFIG = replay.PACKAGE_DIR / 'config'
+
+    def _config_bytes(self):
+        # Bridge/snapshot state is excluded: a running bot rewrites it.
+        return {p.name: p.read_bytes()
+                for pattern in ('parameters*.json', 'portfolio_risk.json') for p in self.CONFIG.glob(pattern)}
+
+    def _strategy(self, params):
+        return replay.runner.resolve_strategy_class(params)[0]
+
+    def test_overlay_equals_loading_the_promoted_file_for_every_pair(self):
+        overrides = {'max_trade_age_minutes': 45, 'eod_tighten_time': '15:30',
+                     'STRATEGY_PARAMS': {'long_atr_sl_multiplier': 2.75, 'use_time_range_filter': False}}
+        for symbol in replay.SYMBOLS:
+            baseline = replay.load_symbol_params(symbol)
+            merged = replay.apply_overrides(symbol, baseline, overrides, self._strategy(baseline))
+            live = json.loads((self.CONFIG / f'parameters_live_{symbol.lower()}.json').read_text(encoding='utf-8'))
+            with tempfile.TemporaryDirectory() as tmp:
+                promoted = Path(tmp) / 'promoted.json'
+                promoted.write_text(json.dumps(replay.merge_overrides(live, overrides)), encoding='utf-8')
+                with patch.dict(os.environ, {'ITRADING_PARAMS_FILE': str(promoted)}):
+                    self.assertEqual(replay.load_symbol_params(symbol), merged, symbol)
+            self.assertNotIn('max_trade_age_minutes', baseline, symbol)
+
+    def test_overrides_that_live_would_ignore_are_rejected(self):
+        baseline = replay.load_symbol_params('EURUSD')
+        for overrides in (
+                {'long_atr_sl_multiplier': 2.0},
+                {'IB_PORT': 7496},
+                {'eod_tighten_time': '3pm'},
+                {'stale_loss_action': 'flatten'},
+                {'STRATEGY_PARAMS': {'long_atr_sl_multipler': 2.0}},
+                {'STRATEGY_PARAMS': {'max_trade_age_minutes': 30}},
+                {'STRATEGY_PARAMS': {'risk_percent': 0.02}},
+                {'STRATEGY_PARAMS': {'portfolio_risk_amount_usd': 100}},
+                {'STRATEGY_PARAMS': {'enable_trailing_stop': True}},
+                {'STRATEGY_PARAMS': {'use_time_range_filter': 'false'}},
+                {'STRATEGY_PARAMS': {'atr_length': 10.5}}):
+            with self.assertRaises(ValueError, msg=overrides):
+                replay.apply_overrides('EURUSD', baseline, overrides, self._strategy(baseline))
+
+    def test_candidate_run_exports_diff_and_leaves_live_files_alone(self):
+        before = self._config_bytes()
+        with tempfile.TemporaryDirectory() as tmp, patch('builtins.print'):
+            df = bars('2026-01-15 00:00', [FLAT] * 200)
+            df.index.name = 'datetime'
+            df.to_csv(Path(tmp) / 'USDJPY.csv')
+            candidate = Path(tmp) / 'candidate.json'
+            candidate.write_text(json.dumps({'USDJPY': {
+                'max_trade_age_minutes': 60, 'STRATEGY_PARAMS': {'long_atr_sl_multiplier': 3.0}}}), encoding='utf-8')
+            argv = ['--symbol', 'USDJPY', '--data-dir', tmp, '--output-dir', tmp]
+            self.assertEqual(0, replay.main(argv + ['--candidate', str(candidate), '--max-trade-age-minutes', '30']))
+            artifact_path, = Path(tmp, 'USDJPY').glob('candidate_USDJPY_*.json')
+            artifact = json.loads(artifact_path.read_text(encoding='utf-8'))
+            reloaded = replay.load_candidate(artifact_path)
+
+        self.assertEqual(before, self._config_bytes())
+        self.assertEqual(artifact['USDJPY'], reloaded['USDJPY'])
+        self.assertEqual({'max_trade_age_minutes': ('<absent>', 30.0),
+                          'STRATEGY_PARAMS.long_atr_sl_multiplier': (3.5, 3.0)},
+                         {d['key']: (d['live_file'], d['candidate']) for d in artifact['_meta']['diff']})
+
+    def test_unsafe_arguments_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('sys.stderr'):
+            candidate = Path(tmp) / 'candidate.json'
+            candidate.write_text('{"USDJPY": {}}', encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                replay.parse_args(['--output-dir', str(self.CONFIG)])
+            with self.assertRaises(SystemExit):
+                replay.parse_args(['--symbol', 'EURUSD', '--candidate', str(candidate)])
+            with self.assertRaises(SystemExit), patch.dict(os.environ, {'ITRADING_PARAMS_FILE': str(candidate)}):
+                replay.parse_args(['--candidate', str(candidate)])
 
 
 if __name__ == '__main__':

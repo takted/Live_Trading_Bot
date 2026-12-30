@@ -7,16 +7,27 @@ Bars come from IBKR (read-only history request, disconnected before the replay) 
 --data-dir or --csv is given. CSV format: datetime (bar OPEN, UTC), open, high, low,
 close[, volume]. Prices are treated as midpoints.
 
+--candidate tries parameter changes without editing the live files. It is a JSON object keyed by
+symbol, holding only the keys to change, named and nested as in parameters_live_<symbol>.json:
+
+    {"USDJPY": {"max_trade_age_minutes": 60, "STRATEGY_PARAMS": {"long_atr_sl_multiplier": 3.0}}}
+
+Each run with overrides also writes <output-dir>\\<SYMBOL>\\candidate_<SYMBOL>_<timestamp>.json with
+the diff against the live file. Promotion is manual; that artifact can be passed back to --candidate.
+
 Examples:
     python -m itrading.scripts.run_historical_replay --symbol USDCHF --duration "30 D" --save-bars
     python -m itrading.scripts.run_historical_replay --symbol USDCHF --data-dir itrading\\backtest_results\\replay\\bars
+    python -m itrading.scripts.run_historical_replay --symbol USDCHF --data-dir <bars> --candidate my_candidate.json
 """
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -48,6 +59,27 @@ BAR = timedelta(minutes=5)
 MIN_BARS = 100
 SUMMARY_COLUMNS = ['symbol', 'trades', 'wins', 'losses', 'win_rate', 'pips', 'gross_pnl',
                    'est_costs', 'net_pnl', 'eod_flattens']
+
+# Top-level keys a candidate may set; everything else there is connection/identity config.
+TOP_LEVEL_NUMBERS = ('max_trade_age_minutes', 'stale_breakeven_plus_pips', 'stale_trail_distance_pips',
+                     'stale_min_stop_distance_pips')
+TOP_LEVEL_TUNABLES = TOP_LEVEL_NUMBERS + ('stale_loss_action', 'eod_tighten_time')
+# STRATEGY_PARAMS keys that must not be tuned here, with the reason shown to the user.
+LOCKED_PARAMS = {
+    **dict.fromkeys(('dataname', 'live_trading', 'signal_queue', 'live_cutoff_dt', 'live_state_in', 'ib_connection',
+                     'live_bridge_stats_in', 'live_snapshot_in', 'export_trade_reports', 'print_signals',
+                     'print_summary', 'verbose_debug', 'lifecycle_logging'), 'owned by the runner'),
+    **dict.fromkeys(('instrument_name', 'contract_size', 'forex_base_currency', 'forex_quote_currency',
+                     'forex_pip_value', 'forex_pip_decimal_places', 'account_currency',
+                     'use_forex_position_calc'), 'instrument definition'),
+    **dict.fromkeys(('portfolio_policy_enabled', 'portfolio_total_capital_usd', 'instrument_capital_allocation_usd',
+                     'instrument_allocation_fraction', 'portfolio_risk_amount_usd',
+                     'max_simultaneous_positions_per_symbol'), 'overwritten by portfolio_risk.json'),
+    'forex_spread_pips': 'live orders ignore it; use --spread-pips',
+}
+GBPUSD_ONLY_PARAMS = ('enable_time_exit', 'time_exit_bars', 'enable_break_even_stop', 'break_even_trigger_pips',
+                      'break_even_plus_pips', 'enable_trailing_stop', 'trailing_stop_trigger_pips',
+                      'trailing_stop_distance_pips', 'trailing_stop_step_pips')
 
 
 @dataclass
@@ -125,6 +157,16 @@ class ReplayCaptureMixin:
             return None
         self.captured.append(Signal(dt, direction, float(size), float(self.stop_level), float(self.take_level)))
         return None
+
+    # The strategy sets entry_atr_increment only after an entry, so these filters would test the
+    # previous trade's value. Each live cycle is a fresh instance where it is still None.
+    def _validate_all_entry_filters(self):
+        self.entry_atr_increment = None
+        return super()._validate_all_entry_filters()
+
+    def _validate_all_short_entry_filters(self):
+        self.entry_atr_increment = None
+        return super()._validate_all_short_entry_filters()
 
     def buy(self, *args, **kwargs):
         return self._capture('LONG', kwargs.get('size'))
@@ -334,6 +376,108 @@ def load_symbol_params(symbol: str) -> dict:
             os.environ['ITRADING_FOREX_INSTRUMENT'] = previous_env
 
 
+def load_candidate(path: Path) -> dict:
+    """Return {symbol: overrides}; keys starting with "_" are artifact metadata."""
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError('expected a JSON object keyed by symbol')
+    candidate = {k: v for k, v in data.items() if not k.startswith('_')}
+    unknown = sorted(set(candidate) - set(SYMBOLS))
+    if unknown:
+        raise ValueError(f'top-level keys must be symbols, got {unknown}')
+    for symbol, overrides in candidate.items():
+        if not isinstance(overrides, dict) or not isinstance(overrides.get('STRATEGY_PARAMS', {}), dict):
+            raise ValueError(f'{symbol}: overrides and STRATEGY_PARAMS must be JSON objects')
+    return candidate
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def apply_overrides(symbol: str, params: dict, overrides: dict, strategy_cls) -> dict:
+    """Return a copy of params with the validated overrides applied; reject anything that would be ignored."""
+    merged = {**params, 'STRATEGY_PARAMS': dict(params['STRATEGY_PARAMS'])}
+    errors = []
+    for key, value in overrides.items():
+        if key == 'STRATEGY_PARAMS':
+            continue
+        if key not in TOP_LEVEL_TUNABLES:
+            errors.append(f'{key}: not a tunable top-level key (strategy keys go under STRATEGY_PARAMS)')
+        elif key in TOP_LEVEL_NUMBERS and not (_is_number(value) and value >= 0):
+            errors.append(f'{key}: must be a number >= 0')
+        elif key == 'stale_loss_action' and value not in ('hold', 'close'):
+            errors.append(f'{key}: must be "hold" or "close"')
+        elif key == 'eod_tighten_time' and not (isinstance(value, str) and (
+                not value or re.fullmatch(r'(0?\d|1[0-6]):[0-5]\d', value))):
+            errors.append(f'{key}: must be "" or HH:MM before 17:00 US/Eastern')
+        else:
+            merged[key] = value
+
+    defaults = dict(strategy_cls.params._getitems())
+    for key, value in overrides.get('STRATEGY_PARAMS', {}).items():
+        name = f'STRATEGY_PARAMS.{key}'
+        current = merged['STRATEGY_PARAMS'].get(key, defaults.get(key))
+        if key in LOCKED_PARAMS:
+            errors.append(f'{name}: locked, {LOCKED_PARAMS[key]}')
+        elif key == 'risk_percent' and merged['STRATEGY_PARAMS'].get('portfolio_policy_enabled'):
+            errors.append(f'{name}: ignored while portfolio_risk.json is enabled (risk is set there)')
+        elif key not in defaults:
+            errors.append(f'{name}: unknown to {strategy_cls.__name__}')
+        elif key in GBPUSD_ONLY_PARAMS and symbol != 'GBPUSD':
+            errors.append(f'{name}: only GBPUSD implements this exit')
+        elif isinstance(current, bool) != isinstance(value, bool) or (_is_number(current) and not _is_number(value)):
+            errors.append(f'{name}: expected the same type as {current!r}, got {value!r}')
+        elif type(current) is int and type(defaults[key]) is int and type(value) is not int:
+            errors.append(f'{name}: must be an integer')
+        else:
+            merged['STRATEGY_PARAMS'][key] = value
+    if errors:
+        raise ValueError('invalid override(s): ' + '; '.join(errors))
+    return merged
+
+
+def cli_overrides(args: argparse.Namespace) -> dict:
+    overrides = {key: getattr(args, key) for key in TOP_LEVEL_TUNABLES if getattr(args, key, None) is not None}
+    if args.ignore_trading_hours:
+        overrides['STRATEGY_PARAMS'] = {'use_time_range_filter': False}
+    return overrides
+
+
+def merge_overrides(base: dict, extra: dict) -> dict:
+    merged = {**base, **extra}
+    if 'STRATEGY_PARAMS' in base or 'STRATEGY_PARAMS' in extra:
+        merged['STRATEGY_PARAMS'] = {**base.get('STRATEGY_PARAMS', {}), **extra.get('STRATEGY_PARAMS', {})}
+    return merged
+
+
+def non_default_params_source() -> bool:
+    return bool(os.getenv('ITRADING_PARAMS_FILE', '').strip()) or \
+        os.getenv('ITRADING_PARAMS_PROFILE', 'live').strip().lower() not in ('', 'live')
+
+
+def build_artifact(symbol: str, overrides: dict, baseline: dict, meta: dict) -> dict:
+    """Re-runnable candidate plus its diff against the live file (which is only read)."""
+    target = PACKAGE_DIR / 'config' / f'parameters_live_{symbol.lower()}.json'
+    raw = target.read_bytes()
+    live = json.loads(raw.decode('utf-8'))
+    diff = []
+    for key, value in overrides.items():
+        nested = key == 'STRATEGY_PARAMS'
+        for name, new in (value.items() if nested else [(key, value)]):
+            effective = baseline.get('STRATEGY_PARAMS', {}) if nested else baseline
+            if name in effective and effective[name] == new:
+                continue
+            source = live.get('STRATEGY_PARAMS', {}) if nested else live
+            diff.append({'key': f'STRATEGY_PARAMS.{name}' if nested else name,
+                         'live_file': source.get(name, '<absent>'), 'candidate': new})
+    return {
+        '_meta': {'target_file': f'itrading/config/{target.name}',
+                  'target_sha256': hashlib.sha256(raw).hexdigest(), 'diff': diff, **meta},
+        symbol: overrides,
+    }
+
+
 def find_csv(symbol: str, data_dir: Path) -> Path:
     exact = data_dir / f'{symbol}.csv'
     if exact.is_file():
@@ -453,10 +597,12 @@ def format_report(header: list, stats: dict, trades: list, skipped: Counter) -> 
 # ---------------------------------------------------------------- run
 
 def run_symbol(symbol: str, args: argparse.Namespace, timestamp: str, bars: pd.DataFrame = None) -> dict:
-    params = load_symbol_params(symbol)
-    for key in ('max_trade_age_minutes', 'stale_loss_action', 'stale_trail_distance_pips', 'eod_tighten_time'):
-        if getattr(args, key) is not None:
-            params[key] = getattr(args, key)
+    baseline = load_symbol_params(symbol)
+    with contextlib.redirect_stdout(io.StringIO()):
+        strategy_cls, label = runner.resolve_strategy_class(baseline)
+    from_file = args.candidate_overrides.get(symbol, {})
+    overrides = merge_overrides(from_file, cli_overrides(args))  # explicit flags win
+    params = apply_overrides(symbol, baseline, overrides, strategy_cls)
     sp = params['STRATEGY_PARAMS']
 
     if bars is None:
@@ -470,8 +616,6 @@ def run_symbol(symbol: str, args: argparse.Namespace, timestamp: str, bars: pd.D
     if len(df) < MIN_BARS:
         raise ValueError(f'{name}: only {len(df)} bars, need at least {MIN_BARS}')
 
-    with contextlib.redirect_stdout(io.StringIO()):
-        strategy_cls, label = runner.resolve_strategy_class(params)
     signals, hours_blocked = collect_signals(df, params, strategy_cls, args.ignore_trading_hours)
     if args.start:
         df = df[df.index >= args.start]
@@ -513,9 +657,23 @@ def run_symbol(symbol: str, args: argparse.Namespace, timestamp: str, bars: pd.D
     elif symbol[3:] == 'JPY' and symbol[:3] != 'USD':
         header.append(f'USD conversion: USDJPY={args.usdjpy_rate} (fixed)')
 
+    if args.candidate:
+        header.append(f'Candidate: {args.candidate}' + ('' if from_file else ' (no entry: baseline)'))
+    if overrides:
+        header.append(f'Overrides: {json.dumps(overrides, sort_keys=True)}')
+
     stats = summarize(symbol, trades)
     report_dir = Path(args.output_dir) / symbol
     report_dir.mkdir(parents=True, exist_ok=True)
+    if overrides and not non_default_params_source():
+        replay_only = {key: getattr(args, key) for key in
+                       ('units', 'spread_pips', 'commission_bps', 'commission_min', 'usdjpy_rate', 'gbpusd_rate')}
+        artifact = build_artifact(symbol, overrides, baseline, {
+            'data': source, 'period_utc': [str(df.index[0]), str(df.index[-1])],
+            'replay_only': replay_only, 'results': stats})
+        artifact_path = report_dir / f'candidate_{symbol}_{timestamp}.json'
+        artifact_path.write_text(json.dumps(artifact, indent=2), encoding='utf-8')
+        print(f'{symbol}: candidate diff -> {artifact_path}')
     report_path = report_dir / f'replay_report_{symbol}_{timestamp}.txt'
     report_path.write_text(format_report(header, stats, trades, skipped), encoding='utf-8')
     print(f'{symbol}: {stats["trades"]} trades, net {stats["net_pnl"]:.2f} USD -> {report_path}')
@@ -567,6 +725,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument('--stale-loss-action', choices=['hold', 'close'])
     parser.add_argument('--stale-trail-distance-pips', type=float)
     parser.add_argument('--eod-tighten-time', help='HH:MM US/Eastern')
+    parser.add_argument('--candidate', help='JSON parameter overrides keyed by symbol (live files are not modified)')
     args = parser.parse_args(argv)
 
     args.symbols = list(dict.fromkeys(args.symbols or SYMBOLS))
@@ -577,10 +736,20 @@ def parse_args(argv=None) -> argparse.Namespace:
     if args.client_id <= 0 or args.client_id in configured_client_ids():
         parser.error(f'--client-id {args.client_id} is reserved or used by a bot config')
     args.end_datetime = args.end_datetime.replace(tzinfo=timezone.utc) if args.end_datetime else ''
-    protected = (PACKAGE_DIR / 'logs', PACKAGE_DIR / 'reports')
+    protected = (PACKAGE_DIR / 'logs', PACKAGE_DIR / 'reports', PACKAGE_DIR / 'config')
     output = Path(args.output_dir).resolve()
     if any(output == p or p in output.parents for p in protected):
-        parser.error('--output-dir must not be inside the live logs or reports directories')
+        parser.error('--output-dir must not be inside the live logs, reports or config directories')
+    args.candidate_overrides = {}
+    if args.candidate:
+        if non_default_params_source():
+            parser.error('--candidate needs ITRADING_PARAMS_FILE unset and ITRADING_PARAMS_PROFILE=live')
+        try:
+            args.candidate_overrides = load_candidate(Path(args.candidate))
+        except (OSError, ValueError) as exc:
+            parser.error(f'--candidate {args.candidate}: {exc}')
+        if not set(args.symbols) & set(args.candidate_overrides):
+            parser.error('--candidate has no entry for any requested symbol')
     return args
 
 
