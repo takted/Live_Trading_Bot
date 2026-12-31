@@ -4,6 +4,9 @@
 
 Exit codes: 0 flat, 1 startup/runtime error, 2 not flat at the deadline,
 3 not connected, 4 orders for the pair owned by another API client.
+
+Actual orders and fills: itrading/reports/<PAIR>/<PAIR>_trades_live_<trading day>.txt
+(the <PAIR>_historical_warmup_*.txt files are simulated, not executions).
 """
 
 import argparse
@@ -40,6 +43,8 @@ class PairSession:
         now_et = started_utc.astimezone(ET)
         # IBKR's trading day rolls at 17:00 ET.
         day = now_et.date() + timedelta(days=1 if now_et.hour >= 17 else 0)
+        self.trading_day = day
+        self.report = None
         midnight = datetime(day.year, day.month, day.day, tzinfo=ET).astimezone(timezone.utc)
         self.flatten_at = runner._get_eod_cutoff_dt(pair, midnight) - timedelta(minutes=15)
         self.deadline = datetime(day.year, day.month, day.day, 16, 59, tzinfo=ET).astimezone(timezone.utc)
@@ -52,6 +57,7 @@ class PairSession:
         self._flatten_retry_at = started_utc
         self._flatten_submitted = False
         self._flatten_logged = False
+        self.market_closed = False
 
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
@@ -61,7 +67,7 @@ class PairSession:
         return self.runner.logger
 
     def entries_allowed(self, params: dict, now_utc: datetime) -> bool:
-        if now_utc >= self.flatten_at:
+        if self.market_closed or now_utc >= self.flatten_at:
             return False
         strategy = params.get('STRATEGY_PARAMS', {})
         if not strategy.get('use_time_range_filter'):
@@ -89,6 +95,8 @@ class PairSession:
         return True
 
     async def connect(self, params: dict) -> bool:
+        if self.report:
+            self.report.attach()
         while not await self._try_connect(params):
             if self._now() >= self.flatten_at:
                 self.exit_code = EXIT_NOT_CONNECTED
@@ -96,6 +104,8 @@ class PairSession:
                 await self._report_protection(params)
                 return False
             await asyncio.sleep(max((self._next_connect - self._now()).total_seconds(), 0))
+        if self.report:
+            self.report.open()
         return True
 
     async def reconnect(self, params: dict) -> bool:
@@ -113,6 +123,10 @@ class PairSession:
             self.runner._adopt_working_brackets_on_restart(params, fills)
         except Exception as exc:
             self.log.error(f"[SESSION] Re-sync after reconnect failed: {exc}", exc_info=True)
+        if self.report:
+            self.report.open()
+            self.report.note('SESSION', 'reconnected')
+            self.report.sync()
         return True
 
     async def _open_orders(self, params: dict):
@@ -147,7 +161,75 @@ class PairSession:
         self.log.info(
             f"[SESSION] {self.pair} clientId={params['IB_CLIENT_ID']} flatten at "
             f"{self.flatten_at.astimezone(ET):%Y-%m-%d %H:%M %Z} ({self.flatten_at:%H:%M} UTC)")
-        return True
+        return await self._check_market_hours(params)
+
+    def _entry_windows(self, params: dict) -> list:
+        """UTC (start, end) stretches of this trading day in which entries are allowed."""
+        day = self.trading_day
+        previous = day - timedelta(days=1)
+        opens = datetime(previous.year, previous.month, previous.day, 17, tzinfo=ET).astimezone(timezone.utc)
+        strategy = params.get('STRATEGY_PARAMS', {})
+        if not strategy.get('use_time_range_filter'):
+            return [(opens, self.flatten_at)]
+        start = strategy['entry_start_hour'] * 60 + strategy['entry_start_minute']
+        end = strategy['entry_end_hour'] * 60 + strategy['entry_end_minute']
+        length = timedelta(minutes=(end - start) % 1440 + 5)
+        windows = []
+        for date_ in (previous, day):
+            begin = datetime(date_.year, date_.month, date_.day, tzinfo=timezone.utc) + timedelta(minutes=start)
+            clipped = max(begin, opens), min(begin + length, self.flatten_at)
+            if clipped[0] < clipped[1]:
+                windows.append(clipped)
+        return windows
+
+    def _clamp_to_early_close(self, closes) -> None:
+        """Flatten 15 minutes before an early close; normal days are left unchanged."""
+        if closes is None:
+            return
+        self.deadline = min(self.deadline, closes - timedelta(minutes=1))
+        flatten_at = min(self.flatten_at, closes - timedelta(minutes=15))
+        if flatten_at == self.flatten_at:
+            return
+        self.log.warning(
+            f"[HOLIDAY] {self.pair} early close {closes.astimezone(ET):%H:%M %Z}: EOD flatten moved from "
+            f"{self.flatten_at.astimezone(ET):%H:%M} to {flatten_at.astimezone(ET):%H:%M}.")
+        self.flatten_at = flatten_at
+        if self.report:
+            self.report.flatten_at = flatten_at
+            self.report.note('SESSION', f"early close; EOD flatten at {flatten_at.astimezone(ET):%H:%M %Z}")
+
+    async def _check_market_hours(self, params: dict) -> bool:
+        """False ends a flat session on a closed market. Any doubt continues startup."""
+        from itrading.src.market_hours import market_status
+        try:
+            details = await self.runner._await_with_timeout(
+                self.runner.ib.reqContractDetailsAsync(self.runner.Forex(self.pair)),
+                self.runner._ib_request_timeout_seconds(params),
+                f"reqContractDetailsAsync[{self.pair}]", default=None)
+            if not details:
+                raise ValueError('no contract details returned')
+            is_open, reason, closes = market_status(
+                details[0].tradingHours, details[0].timeZoneId, self.trading_day, self._entry_windows(params))
+        except Exception as exc:
+            self.log.warning(
+                f"[HOLIDAY] {self.pair} could not check IBKR tradingHours ({exc}); continuing startup.")
+            return True
+        if is_open:
+            self._clamp_to_early_close(closes)
+            return True
+        self.market_closed = True
+        self._clamp_to_early_close(closes)
+        message = f"[HOLIDAY] Market closed per IBKR tradingHours: {self.pair} {reason}."
+        if self.report:
+            self.report.note('SESSION', message)
+        if not await self.is_flat(params):
+            self.log.critical(
+                f"{message} Position or orders not confirmed flat; no new entries, "
+                f"continuing to manage them. Check TWS.")
+            return True
+        self.log.info(f"{message} Exiting.")
+        self.exit_code = EXIT_FLAT
+        return False
 
     def _open_ledger_trades(self) -> list:
         bridge = self.runner.live_lifecycle_bridge
@@ -219,8 +301,13 @@ class PairSession:
 
     async def tick(self, params: dict) -> bool:
         """One main-loop pass. True ends the session."""
+        # Read fills before returning True: disconnecting clears them.
         try:
-            return await self._tick(params)
+            done = await self._tick(params)
+            if self.report:
+                self.report.sync()
+                self.report.finished = done
+            return done
         except Exception as exc:
             self.log.error(f"[SESSION] {self.pair} loop error: {exc}", exc_info=True)
             if self._now() < self.deadline:
@@ -240,6 +327,8 @@ class PairSession:
 
         if not self._flatten_logged:
             self.log.info(f"[SESSION] {self.pair} EOD flatten started.")
+            if self.report:
+                self.report.note('FLATTEN', 'EOD flatten started')
             self._flatten_logged = True
         if connected:
             if now >= self._flatten_retry_at:
@@ -279,10 +368,11 @@ class PairSession:
                 confirmed = signed != 0 and covered >= abs(signed) - 0.5
         except Exception as exc:
             self.log.error(f"[SESSION] Protection check failed: {exc}", exc_info=True)
-        self.log.critical(
-            f"[SESSION] {self.pair} protective stop: " + (
-                'CONFIRMED working; close the position and cancel the stop manually.' if confirmed
-                else 'UNCONFIRMED; check TWS immediately.'))
+        verdict = ('CONFIRMED working; close the position and cancel the stop manually.' if confirmed
+                   else 'UNCONFIRMED; check TWS immediately.')
+        self.log.critical(f"[SESSION] {self.pair} protective stop: {verdict}")
+        if self.report:
+            self.report.note('ALERT', f"not flat; protective stop {verdict}")
 
 
 def _client_id(value: str) -> int:
@@ -330,6 +420,7 @@ def main(argv=None) -> int:
 
     sys.path.insert(0, str(ROOT))
     from itrading.scripts import run_forex_live as runner
+    from itrading.src.live_trade_report import LiveTradeReport
 
     params = runner.load_params()
     if not runner._eod_flatten_enabled(params):
@@ -337,12 +428,17 @@ def main(argv=None) -> int:
         return EXIT_ERROR
     session = PairSession(runner, args.pair, datetime.now(timezone.utc))
     runner.entry_guard = session.entries_allowed
+    session.report = LiveTradeReport(
+        runner.ib, args.pair, args.client_id, session.trading_day, session.flatten_at,
+        REPORTS_DIR / args.pair, runner._contract_matches_forex_pair,
+        lambda: (runner._get_net_position_for_forex_pair(args.pair) or {}).get('qty'), runner.logger)
     runner.util.patchAsyncio()
     try:
         asyncio.run(runner.main(session))
     except KeyboardInterrupt:
         runner.logger.warning("[SESSION] Interrupted; positions are NOT flattened.")
     code = EXIT_ERROR if session.exit_code is None else session.exit_code
+    session.report.close('FLAT' if code == EXIT_FLAT else f'NOT CONFIRMED FLAT (exit {code})')
     runner.logger.info(f"[SESSION] {args.pair} exit code {code}")
     return code
 

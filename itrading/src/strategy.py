@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 # Add project root to path to allow importing 'itrading'
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from itrading.src import config
+from itrading.src import warmup_exit_sim
 
 
 """Advanced ITradinggStrategy - AUDUSD Trading System
@@ -457,6 +458,7 @@ class ITradingStrategy(bt.Strategy):
         print_signals=True,
         print_summary=False,         # Print === ITRADING SUMMARY === block at strategy stop (set True to enable)
         export_trade_reports=True,
+        simulate_warmup_exits=True,  # Warm-up report only: simulated SL/TP/EOD exits, never orders
         bars_report_callback=None,
         lifecycle_logging=False,  # Compact lifecycle logger (init/prenext/next1/notify_order/notify_trade/stop)
         dataname=None,
@@ -522,6 +524,8 @@ class ITradingStrategy(bt.Strategy):
             # Store trade entry data (simplified - keep ATR Current, add back increment)
             trade_entry = {
                 'entry_time': dt,
+                'entry_price': entry_price,
+                'bar_index': current_bar - 1,
                 'direction': signal_direction,
                 'stop_level': self.stop_level,
                 'take_level': self.take_level,
@@ -540,6 +544,9 @@ class ITradingStrategy(bt.Strategy):
             self.trade_report_file.write(f"Time: {dt.strftime('%Y-%m-%d %H:%M:%S')}\n")
             self.trade_report_file.write(f"Direction: {signal_direction}\n")
             self.trade_report_file.write(f"ATR Current: {current_atr:.6f}\n")  # Keep this - very important!
+            if stored_signal_atr is not None:
+                self.trade_report_file.write(
+                    f"ATR at Signal Bar: {stored_signal_atr:.6f} (ATR Range applies here, not at entry)\n")
             # Always show ATR increment - USER REQUESTED: Add ATR increment in each entry
             stored_increment = getattr(self, 'entry_atr_increment', None)
             print(f"🔍 DEBUG: entry_atr_increment = {stored_increment}")  # DEBUG
@@ -660,6 +667,10 @@ class ITradingStrategy(bt.Strategy):
         """Close trade reporting file and generate summary"""
         if self.trade_report_file:
             try:
+                if self.p.simulate_warmup_exits and not self.p.live_trading:
+                    self._write_simulated_exits()
+                    return
+
                 # Write summary
                 total_trades = len(self.trade_reports)
                 winning_trades = [t for t in self.trade_reports if t.get('pnl', 0) > 0]
@@ -692,6 +703,25 @@ class ITradingStrategy(bt.Strategy):
             except Exception as e:
                 print(f"Trade reporting close error: {e}")
 
+            self.trade_report_file = None
+
+    def _write_simulated_exits(self):
+        """Finish the warm-up report with simulated exits; reads bars only, never touches orders."""
+        try:
+            count = len(self)
+            bars = list(zip(
+                (bt.num2date(value) for value in self.data.datetime.array[:count]),
+                self.data.open.array[:count], self.data.high.array[:count],
+                self.data.low.array[:count], self.data.close.array[:count]))
+            pair = self._normalized_instrument_name()
+            lines = warmup_exit_sim.report_lines(pair, self.trade_reports, bars, self.p.enable_eod_flatten)
+            self.trade_report_file.write("\n".join(lines) + "\n")
+            print(f"📊 Warm-up report completed: {len(self.trade_reports)} simulated entries")
+        except Exception as e:
+            print(f"⚠️  Warm-up exit simulation failed: {e}")
+            self.trade_report_file.write(f"\nSIMULATED EXITS UNAVAILABLE: {e}\n")
+        finally:
+            self.trade_report_file.close()
             self.trade_report_file = None
 
     def _cross_above(self, a, b):
@@ -1297,14 +1327,14 @@ class ITradingStrategy(bt.Strategy):
                 report_dir.mkdir(exist_ok=True)
                 from datetime import datetime
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                report_filename = f"{asset_name}_trades_{timestamp}.txt"
+                report_filename = f"{asset_name}_historical_warmup_{timestamp}.txt"
                 report_path = report_dir / report_filename
 
                 # Open trade report file
                 self.trade_report_file = open(report_path, 'w', encoding='utf-8')
 
                 # Write header
-                self.trade_report_file.write(f"=== ITRADING STRATEGY TRADE REPORT ===\n")
+                self.trade_report_file.write(f"=== ITRADING HISTORICAL WARM-UP REPORT (SIMULATED - NOT EXECUTIONS) ===\n")
                 self.trade_report_file.write(f"Asset: {asset_name}\n")
                 self.trade_report_file.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
 
@@ -1367,7 +1397,7 @@ class ITradingStrategy(bt.Strategy):
 
                 # Common parameters
                 self.trade_report_file.write("Common Parameters:\n")
-                self.trade_report_file.write(f"  Risk Percent: {self.p.risk_percent:.1f}%\n")
+                self.trade_report_file.write(f"  Risk Percent: {self.p.risk_percent:.1%}\n")
                 if self.p.use_time_range_filter:
                     self.trade_report_file.write(
                         f"  Trading Hours: {self.p.entry_start_hour:02d}:{self.p.entry_start_minute:02d} - {self.p.entry_end_hour:02d}:{self.p.entry_end_minute:02d} UTC\n")
