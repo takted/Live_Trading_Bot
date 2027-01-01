@@ -168,6 +168,10 @@ class UntrackedPositionTests(unittest.IsolatedAsyncioTestCase):
 class EodFlattenTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         runner._eod_protected_trade_ids.clear()
+        runner._eod_close_attempts.clear()
+        patcher = patch.object(runner, '_quotes_are_live', lambda: True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.bridge, self.trade = make_bridge(filled=True)
         self.ib = MagicMock()
         self.ib.openOrders.return_value = [SimpleNamespace(orderId=175), SimpleNamespace(orderId=176)]

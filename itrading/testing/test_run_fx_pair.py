@@ -182,6 +182,65 @@ class FlattenTests(unittest.IsolatedAsyncioTestCase):
                 await pair.prepare(PARAMS, [])
             self.assertEqual(len(fresh.trades), expected, position)
 
+    async def test_position_mismatch_is_flat_only_when_session_fills_net_to_zero(self):
+        pair = self.make(utc(2026, 1, 5, 21, 46))
+        self.position = {'qty': -5000.0}
+        self.bridge.trades['LIVE-000001'].status = 'CLOSED'
+        contract = self.working_order().contract
+        fills = [SimpleNamespace(contract=contract, execution=SimpleNamespace(
+            execId=exec_id, side=side, shares=5000.0)) for exec_id, side in (('a.01', 'BOT'), ('b.01', 'SLD'))]
+
+        self.ib.fills.return_value = fills[:1]
+        self.assertFalse(await pair.is_flat(PARAMS))
+        self.ib.fills.return_value = fills
+        self.assertTrue(await pair.is_flat(PARAMS))
+
+    async def test_stop_without_a_trade_blocks_startup(self):
+        pair = self.make(utc(2026, 1, 5, 7))
+        self.bridge.trades.clear()
+        orphan = self.working_order()
+        orphan.order.orderType, orphan.order.parentId = 'STP', 0
+        self.orders = [orphan]
+
+        self.assertFalse(await pair.prepare(PARAMS, []))
+        self.assertEqual(pair.exit_code, run_fx_pair.EXIT_FOREIGN_ORDERS)
+        self.ib.cancelOrder.assert_not_called()
+
+    async def test_new_stop_id_is_saved(self):
+        pair = self.make(utc(2026, 1, 5, 7))
+        pair._save_state()
+        self.bridge.trades['LIVE-000001'].stop_loss_order_id = 999
+        pair._save_state()
+
+        saved = LiveLifecycleBridge.load_from_file(pair.state_file, MagicMock())
+        self.assertEqual(saved.trades['LIVE-000001'].stop_loss_order_id, 999)
+
+    def test_events_of_another_client_are_ignored(self):
+        self.ib.client.clientId = 109
+        bridge = MagicMock()
+        with patch.object(runner, 'live_lifecycle_bridge', bridge):
+            runner._on_ib_order_status_event(SimpleNamespace(
+                order=SimpleNamespace(clientId=101, orderId=175), orderStatus=SimpleNamespace()))
+            runner._on_ib_exec_details_event(None, SimpleNamespace(
+                contract=None, execution=SimpleNamespace(clientId=101, orderId=175)))
+        bridge.on_order_status.assert_not_called()
+        bridge.on_execution.assert_not_called()
+
+    def test_flat_bars_are_not_live_quotes(self):
+        bar = SimpleNamespace(time=utc(2026, 1, 5, 21, 0), open_=1.0, high=1.0, low=1.0, close=1.0)
+        with patch.object(runner, 'g_last_tick_info', None), \
+                patch.object(runner, 'g_last_price_change_at', None), \
+                patch.object(runner, 'last_live_bar_received_at', None), \
+                patch.object(runner, 'live_bar_count', 0), \
+                patch.object(runner, 'last_processed_time', bar.time), \
+                patch.object(runner, '_console_print_with_instrument'):
+            runner.on_bar_update([bar], True)
+            runner.on_bar_update([bar], True)
+            self.assertFalse(runner._quotes_are_live())
+            bar.close = 1.0001
+            runner.on_bar_update([bar], True)
+            self.assertTrue(runner._quotes_are_live())
+
     async def test_restart_recovers_persisted_entry_time(self):
         entered = utc(2026, 1, 5, 3)
         self.bridge.trades['LIVE-000001'].entry_time = entered
@@ -230,6 +289,9 @@ class FakeBroker:
     def openOrders(self):
         return [t.order for t in self.openTrades()]
 
+    def fills(self):
+        return []
+
     def openTrades(self):
         return [t for t in self.trades.values() if t.orderStatus.status in ('PreSubmitted', 'Submitted')]
 
@@ -241,6 +303,8 @@ class FakeBroker:
             self.trades[order.orderId].orderStatus.status = 'Cancelled'
 
     def placeOrder(self, contract, order):
+        if order.orderId in self.trades:  # a modification, not a new order
+            return self.trades[order.orderId]
         self.placed.append(order)
         return self._add(order, self.market_status if order.orderType == 'MKT' else 'PreSubmitted')
 
@@ -256,12 +320,17 @@ class FakeBroker:
 class StopRestoreTests(unittest.IsolatedAsyncioTestCase):
     def start(self, broker, price=0.866, reprice=False):
         runner._eod_protected_trade_ids.clear()
+        runner._eod_close_attempts.clear()
         self.broker, self.bridge, self.log = broker, filled_bridge(), MagicMock()
         patches = {
             'ib': broker, 'live_lifecycle_bridge': self.bridge, 'logger': self.log,
             '_get_open_orders_for_instrument': broker.open_order_rows,
             '_get_net_position_for_forex_pair': lambda pair: {'qty': 5000.0},
             '_current_live_price': lambda: price,
+            '_quotes_are_live': lambda: price is not None,
+            '_get_open_trade_snapshot_by_order_id': lambda pair, order_id: next(
+                (t for t in broker.openTrades() if t.order.orderId == order_id), None),
+            '_GTC_SETTLE_SECONDS': 0.01,
             '_modify_order_and_confirm': AsyncMock(return_value=reprice),
             '_EOD_CANCEL_TIMEOUT_SECONDS': 0.01, '_EOD_FILL_TIMEOUT_SECONDS': 0.01,
             '_EOD_MARKETABLE_WAIT_SECONDS': 0.01,
@@ -300,16 +369,36 @@ class StopRestoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pair.exit_code, run_fx_pair.EXIT_NOT_FLAT)
         self.assertIn('protective stop: CONFIRMED', self.logged())
 
-    async def test_stale_quote_after_restart_restores_stop(self):
+        # Two failed closes: the stop is now left alone.
+        placed, stop = len(self.broker.placed), self.broker.working_stops()[0]
+        self.assertFalse(await runner._graceful_flatten_positions_and_orders('USDCHF', PARAMS))
+        self.assertEqual((len(self.broker.placed), self.broker.working_stops()), (placed, [stop]))
+
+    async def test_frozen_quotes_keep_the_original_stop_as_gtc(self):
         pair = self.start(FakeBroker(), price=None)
+        original, = self.broker.working_stops()
+        original.tif = 'DAY'
 
         await pair.tick(PARAMS)
 
         runner._modify_order_and_confirm.assert_not_awaited()
+        self.assertEqual(self.broker.placed, [])
+        self.assertEqual(self.broker.working_stops(), [original])
+        self.assertEqual(original.tif, 'GTC')
+
+    async def test_frozen_quotes_restore_a_missing_stop_without_closing(self):
+        broker = FakeBroker()
+        broker.trades[176].orderStatus.status = 'Cancelled'
+        self.start(broker, price=None)
+        runner._eod_protected_trade_ids.add('LIVE-000001')
+
+        self.assertFalse(await runner._graceful_flatten_positions_and_orders('USDCHF', PARAMS))
+
+        self.assertEqual([o.orderType for o in broker.placed], ['STP'])
         self.assert_restored()
 
     async def test_unfilled_close_is_cancelled_before_stop_is_restored(self):
-        pair = self.start(FakeBroker(market_status='Submitted'), price=None)
+        pair = self.start(FakeBroker(market_status='Submitted'))
 
         await pair.tick(PARAMS)
 
@@ -320,7 +409,7 @@ class StopRestoreTests(unittest.IsolatedAsyncioTestCase):
         broker = FakeBroker()
         cancel = broker.cancelOrder
         broker.cancelOrder = lambda order: order.orderId == 175 or cancel(order)
-        self.start(broker, price=None)
+        self.start(broker)
 
         self.assertFalse(await runner._graceful_flatten_positions_and_orders('USDCHF', PARAMS))
 
@@ -329,7 +418,7 @@ class StopRestoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfirmed_close_cancel_places_no_second_exit(self):
         broker = FakeBroker(market_status='Submitted')
-        self.start(broker, price=None)
+        self.start(broker)
         cancel = broker.cancelOrder
         broker.cancelOrder = lambda order: order.orderType == 'MKT' or cancel(order)
 
@@ -340,7 +429,7 @@ class StopRestoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_mid_flatten_alerts_unconfirmed(self):
         broker = FakeBroker()
-        pair = self.start(broker, price=None)
+        pair = self.start(broker)
         broker.cancelOrder = lambda order: setattr(broker, 'connected', False)
 
         await pair.tick(PARAMS)

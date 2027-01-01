@@ -3,7 +3,11 @@
     python -m itrading.scripts.run_fx_pair --pair EURUSD --client-id 104
 
 Exit codes: 0 flat, 1 startup/runtime error, 2 not flat at the deadline,
-3 not connected, 4 orders for the pair owned by another API client.
+3 not connected, 4 orders for the pair owned by another API client,
+or a stop order with no matching trade.
+
+At the flatten time the stop is not cancelled while quotes are frozen, or after two
+failed market closes; the session then exits 2 with the GTC stop still working.
 
 Actual orders and fills: itrading/reports/<PAIR>/<PAIR>_trades_live_<trading day>.txt
 (the <PAIR>_historical_warmup_*.txt files are simulated, not executions).
@@ -57,6 +61,8 @@ class PairSession:
         self._flatten_retry_at = started_utc
         self._flatten_submitted = False
         self._flatten_logged = False
+        self._executions = {}
+        self._mismatch_logged = False
         self.market_closed = False
 
     def _now(self) -> datetime:
@@ -118,7 +124,10 @@ class PairSession:
                 self.runner.ib.reqExecutionsAsync(),
                 self.runner._ib_request_timeout_seconds(params),
                 f"reqExecutionsAsync[{self.pair}]-reconnect", default=[])
-            for fill in fills or []:
+            self._record_executions(fills)
+            fills = [f for f in fills or []
+                     if self.runner._is_own_client(getattr(f.execution, 'clientId', None))]
+            for fill in fills:
                 self.runner._on_ib_exec_details_event(None, fill)
             self.runner._adopt_working_brackets_on_restart(params, fills)
         except Exception as exc:
@@ -158,6 +167,16 @@ class PairSession:
             self.exit_code = EXIT_FOREIGN_ORDERS
             return False
         self._restore_state(fills)
+        orphans = self._orphan_stops(orders or [])
+        if orphans:
+            details = ', '.join(f"orderId={t.order.orderId}" for t in orphans)
+            message = (f"[SESSION] {self.pair} has stop orders with no matching trade ({details}); "
+                       f"they could open a position. Not trading; check TWS.")
+            self.log.critical(message)
+            if self.report:
+                self.report.note('ALERT', message)
+            self.exit_code = EXIT_FOREIGN_ORDERS
+            return False
         self.log.info(
             f"[SESSION] {self.pair} clientId={params['IB_CLIENT_ID']} flatten at "
             f"{self.flatten_at.astimezone(ET):%Y-%m-%d %H:%M %Z} ({self.flatten_at:%H:%M} UTC)")
@@ -279,15 +298,55 @@ class PairSession:
         bridge = self.runner.live_lifecycle_bridge
         if bridge is None:
             return
-        signature = [(t.trade_id, t.status, t.remaining_size, t.entry_time) for t in bridge.trades.values()]
+        signature = [
+            (t.trade_id, t.status, t.remaining_size, t.entry_time,
+             t.take_profit_order_id, t.stop_loss_order_id, t.manual_exit_order_id)
+            for t in bridge.trades.values()]
         if signature != self._signature and bridge.save_to_file(self.state_file):
             self._signature = signature
 
+    def _orphan_stops(self, orders: list) -> list:
+        """Working stops that belong to no open trade and no working parent order."""
+        if self._open_ledger_trades():
+            return []
+        working = {t.order.orderId for t in orders}
+        return [t for t in orders
+                if str(getattr(t.order, 'orderType', '')).startswith('STP')
+                and getattr(t.order, 'parentId', 0) not in working]
+
+    def _record_executions(self, fills=None) -> None:
+        """Keep the pair's signed fills; ib_async forgets them on disconnect."""
+        for fill in list(self.runner.ib.fills()) + list(fills or []):
+            if not self.runner._contract_matches_forex_pair(fill.contract, self.pair):
+                continue
+            execution = fill.execution
+            # A corrected execution repeats the id with a new suffix.
+            key = execution.execId.rsplit('.', 1)[0]
+            self._executions[key] = execution.shares if execution.side == 'BOT' else -execution.shares
+
+    def _flat_by_executions(self) -> bool:
+        """True when this session saw a trade close and its fills net to zero."""
+        self._record_executions()
+        bridge = self.runner.live_lifecycle_bridge
+        return (bool(self._executions) and abs(sum(self._executions.values())) < 0.5
+                and bridge is not None
+                and any(t.symbol.upper() == self.pair and t.status == 'CLOSED' for t in bridge.trades.values()))
+
     async def is_flat(self, params: dict) -> bool:
         orders = await self._open_orders(params)
-        return (orders == []
-                and self.runner._get_net_position_for_forex_pair(self.pair) is None
-                and not any(t.remaining_size > 0 for t in self._open_ledger_trades()))
+        if orders != [] or any(t.remaining_size > 0 for t in self._open_ledger_trades()):
+            return False
+        position = self.runner._get_net_position_for_forex_pair(self.pair)
+        if position is None:
+            return True
+        if not self._flat_by_executions():
+            return False
+        if not self._mismatch_logged:
+            self.log.warning(
+                f"[SESSION] {self.pair} positions() shows {position['qty']} but this session's fills net "
+                f"to zero; treating as flat. Check TWS.")
+            self._mismatch_logged = True
+        return True
 
     async def _flatten(self, params: dict) -> None:
         # Include trades whose bracket expired or was rejected, if the broker confirms the side.
@@ -303,6 +362,7 @@ class PairSession:
         """One main-loop pass. True ends the session."""
         # Read fills before returning True: disconnecting clears them.
         try:
+            self._record_executions()
             done = await self._tick(params)
             if self.report:
                 self.report.sync()

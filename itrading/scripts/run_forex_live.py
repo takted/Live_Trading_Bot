@@ -36,6 +36,10 @@ _EOD_CANCEL_TIMEOUT_SECONDS = 10.0
 _EOD_FILL_TIMEOUT_SECONDS = 30.0
 _EOD_RETRY_SECONDS = 30.0
 _eod_protected_trade_ids: set = set()
+_EOD_MAX_CLOSE_ATTEMPTS = 2
+_eod_close_attempts: dict = {}
+_GTC_SETTLE_SECONDS = 2.0
+_FROZEN_QUOTE_SECONDS = 120.0
 
 
 async def _wait_until(predicate, timeout_seconds: float, poll_seconds: float = 0.25) -> bool:
@@ -123,9 +127,60 @@ async def _cancel_unfilled_close(placed) -> bool:
     return ib.isConnected() and placed.orderStatus.status in _DEAD_ORDER_STATUSES | {'Filled'}
 
 
+async def _make_protection_gtc(instrument: str, trade) -> None:
+    """Move the working stop/TP to GTC in place, so neither expires at 17:00 ET."""
+    for order_id in (trade.stop_loss_order_id, trade.take_profit_order_id):
+        live = _get_open_trade_snapshot_by_order_id(instrument, _safe_int(order_id, 0))
+        done = _DEAD_ORDER_STATUSES | {'Filled'}
+        if live is None or live.orderStatus.status in done \
+                or str(getattr(live.order, 'tif', '')).upper() == 'GTC':
+            continue
+        modified = copy.copy(live.order)
+        modified.tif = 'GTC'
+        modified.transmit = True
+        try:
+            ib.placeOrder(live.contract, modified)
+        except Exception as exc:
+            logger.critical(f"[EOD-PROTECT] {instrument} order {order_id} GTC change failed ({exc}).")
+            continue
+        await _wait_until(lambda: live.orderStatus.status in done, _GTC_SETTLE_SECONDS)
+        if live.orderStatus.status in done:
+            logger.critical(
+                f"[EOD-PROTECT] {instrument} order {order_id} is {live.orderStatus.status} after GTC change.")
+            continue
+        # IB's openOrder echo does not carry tif, so this cannot be confirmed over the API.
+        live.order.tif = 'GTC'
+        logger.warning(f"[EOD-PROTECT] {instrument} order {order_id} GTC requested; verify in TWS.")
+
+
+async def _hold_protection(instrument: str, params: dict, trades: list, why: str) -> None:
+    """Leave the position on its stop instead of cancelling it for a close that cannot fill."""
+    rows = _get_open_orders_for_instrument(instrument)
+    open_ids = {o['order_id'] for o in rows}
+    position = _get_net_position_for_forex_pair(instrument)
+    for trade in trades:
+        if trade.remaining_size <= 0:
+            if trade.parent_order_id in open_ids:
+                _cancel_open_order_for_instrument(instrument, trade.parent_order_id)
+            continue
+        sign = 1 if trade.direction == 'LONG' else -1
+        if trade.stop_loss_order_id not in open_ids and position is not None and position['qty'] * sign < 0:
+            logger.critical(
+                f"[EOD-PROTECT] {instrument} broker position {position['qty']} opposes the fill ledger; "
+                f"no stop placed. Check TWS immediately.")
+            continue
+        if await _restore_protective_stop(instrument, params, trade, trade.remaining_size):
+            await _make_protection_gtc(instrument, trade)
+            # Puts a stop back if the broker killed the order while changing it.
+            await _restore_protective_stop(instrument, params, trade, trade.remaining_size)
+        logger.critical(
+            f"[EOD-PROTECT] {instrument} {trade.trade_id}: {why}; no close order sent, stop not cancelled.")
+
+
 async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) -> bool:
     """Cancel working orders, then close the position at market.
 
+    Protection is left working while quotes are frozen or after repeated failed closes.
     A protective stop is restored whenever the close fails after protection was cancelled.
     Returns False when no close order can still fill and it is safe to retry.
     """
@@ -159,6 +214,10 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
     def signed_ledger(trades: list) -> float:
         return sum(t.remaining_size if t.direction == 'LONG' else -t.remaining_size for t in trades)
 
+    if active_protected() and not _quotes_are_live():
+        await _hold_protection(instrument, params, active_protected(), 'quotes are frozen or stale')
+        return False
+
     # Preferred exit: re-price the working TP, so the stop stays in force until the position is gone.
     repriced = []
     price = _current_live_price()
@@ -178,6 +237,17 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
             f"[EOD-FLAT] {instrument} broker position {position['qty']} opposes the fill ledger; "
             f"protection left in place. Reconcile in TWS.")
         return False
+
+    # Past this point protection gets cancelled, so the market close must have a fair chance.
+    if active_protected():
+        why = None
+        if not _quotes_are_live():
+            why = 'quotes are frozen or stale'
+        elif any(_eod_close_attempts.get(t.trade_id, 0) >= _EOD_MAX_CLOSE_ATTEMPTS for t in active_protected()):
+            why = f'{_EOD_MAX_CLOSE_ATTEMPTS} market closes failed'
+        if why:
+            await _hold_protection(instrument, params, active_protected(), why)
+            return False
 
     # Exits of a position the bot has no record of are left alone, in case that position is real.
     preserved = set()
@@ -260,6 +330,7 @@ async def _graceful_flatten_positions_and_orders(instrument: str, params: dict) 
         order.tif = 'DAY'
         order.orderId = ib.client.getReqId()
         if bridge_trade is not None:
+            _eod_close_attempts[bridge_trade.trade_id] = _eod_close_attempts.get(bridge_trade.trade_id, 0) + 1
             live_lifecycle_bridge.register_manual_exit_order(
                 bridge_trade.trade_id, order.orderId, 'EOD_FLATTEN', action, quantity)
 
@@ -568,6 +639,7 @@ last_processed_time = None
 historical_df = None
 active_tasks = set()
 g_last_tick_info = None
+g_last_price_change_at = None
 last_live_bar_received_at = None
 live_bar_count = 0
 last_live_processed_dt = None
@@ -1258,6 +1330,12 @@ def _save_snapshot_5_minutes(
     )
 
 
+def _is_own_client(client_id) -> bool:
+    """Order ids repeat across API clients, so the ledger must ignore other clients' events."""
+    own = getattr(getattr(ib, 'client', None), 'clientId', None)
+    return not (isinstance(own, int) and isinstance(client_id, int) and client_id != own)
+
+
 def _on_ib_order_status_event(*args):
     """Bridge IB order status events into normalized live lifecycle events."""
     if live_lifecycle_bridge is None or not args:
@@ -1266,7 +1344,7 @@ def _on_ib_order_status_event(*args):
     trade = args[0]
     order = getattr(trade, 'order', None)
     status_obj = getattr(trade, 'orderStatus', None)
-    if order is None or status_obj is None:
+    if order is None or status_obj is None or not _is_own_client(getattr(order, 'clientId', None)):
         return
 
     live_lifecycle_bridge.on_order_status(
@@ -1295,7 +1373,7 @@ def _on_ib_exec_details_event(*args):
     fill_obj = args[-1]
     execution = getattr(fill_obj, 'execution', None)
     contract = getattr(fill_obj, 'contract', None)
-    if execution is None:
+    if execution is None or not _is_own_client(getattr(execution, 'clientId', None)):
         return
 
     commission_report = getattr(fill_obj, 'commissionReport', None)
@@ -1338,7 +1416,7 @@ def _on_ib_commission_report_event(trade, fill, report):
     if live_lifecycle_bridge is None:
         return
     execution = getattr(fill, 'execution', None)
-    if execution is None:
+    if execution is None or not _is_own_client(getattr(execution, 'clientId', None)):
         return
     live_lifecycle_bridge.on_commission(
         _safe_int(getattr(execution, 'orderId', None), 0),
@@ -1721,6 +1799,13 @@ def _current_live_price() -> Optional[float]:
     return price if price > 0 else None
 
 
+def _quotes_are_live() -> bool:
+    """False when bars are missing, or keep arriving without the price moving."""
+    if _current_live_price() is None or g_last_price_change_at is None:
+        return False
+    return (datetime.now(timezone.utc) - g_last_price_change_at).total_seconds() <= _FROZEN_QUOTE_SECONDS
+
+
 async def _close_trade_now(params: dict, trade, price: Optional[float], reason: str) -> bool:
     """Re-price the working TP through the market so OCA retires the stop with no unprotected gap."""
     instrument = str(params.get('FOREX_INSTRUMENT', '')).strip().upper()
@@ -1800,6 +1885,7 @@ async def _run_order_management_cycle(params: dict, state: dict, now_utc: dateti
         state['flattened'] = False
         state['retry_at'] = None
         _eod_protected_trade_ids.clear()
+        _eod_close_attempts.clear()
     elif _eod_flatten_enabled(params):
         retry_at = state.get('retry_at')
         if not state.get('flattened') and (retry_at is None or now_utc >= retry_at):
@@ -2989,6 +3075,7 @@ async def execute_live_trade(contract, signal, params):
 def on_bar_update(bars, has_new_bar):
     """Callback triggered on new bar data."""
     global last_processed_time, active_tasks, g_last_tick_info, last_live_bar_received_at, live_bar_count
+    global g_last_price_change_at
 
     if not bars:
         return
@@ -3005,6 +3092,9 @@ def on_bar_update(bars, has_new_bar):
 
     # Print live ticks as they come in
     current_tick_info = (current_time, latest_bar.close, latest_bar.open_, latest_bar.high, latest_bar.low)
+    if latest_bar.high != latest_bar.low or (
+            g_last_tick_info is not None and latest_bar.close != g_last_tick_info[1]):
+        g_last_price_change_at = last_live_bar_received_at
     if current_tick_info != g_last_tick_info:
         _console_print_with_instrument(
             'Live Tick',
@@ -3330,8 +3420,10 @@ async def run_bot(session=None):
     until the session reports it is finished.
     """
     global last_live_processed_dt, live_strategy_state, live_lifecycle_bridge, last_bt_cycle_summary
-    global last_live_bar_received_at, live_bar_count
+    global last_live_bar_received_at, live_bar_count, g_last_price_change_at
     global active_strategy_class, active_strategy_label
+    g_last_price_change_at = None
+    _eod_close_attempts.clear()
     last_live_processed_dt = None
     live_strategy_state = None
     last_bt_cycle_summary = None
@@ -3405,6 +3497,7 @@ async def run_bot(session=None):
             f"reqExecutionsAsync[{instrument}]",
             default=[],
         )
+        fills = [f for f in fills or [] if _is_own_client(getattr(f.execution, 'clientId', None))]
         completed_trades = await _get_completed_orders_for_instrument(instrument, params=params)
         completed_added = 0
         if completed_trades:
